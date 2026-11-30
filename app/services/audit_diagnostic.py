@@ -368,6 +368,18 @@ class WebsiteAuditScanner:
             logger.warning("Places Details (New) request error for %s: %s", place_id, e)
         return None
 
+    @staticmethod
+    def _normalize_phone(phone: str) -> str:
+        """Normalize phone number to digits only, handling country code variations."""
+        if not phone:
+            return ""
+        digits = re.sub(r"\D", "", phone)
+        if digits.startswith("00"):
+            digits = digits[2:]
+        if len(digits) > 7 and digits.startswith("0"):
+            digits = digits[1:]
+        return digits
+
     def _extract_place_id_from_maps_url(self, maps_url: str) -> Optional[str]:
         """Best-effort extraction of a place_id / cid token from a Maps URL."""
         if not maps_url:
@@ -661,18 +673,26 @@ class WebsiteAuditScanner:
             "impact": "Linking your live domain passes local authority directly to your website.",
         })
 
-        # 3. Phone Number Consistency
+        # 3. Phone Number Consistency (normalized NAP match)
         gbp_phone = profile.get("phone") or ""
         tel_links = [a.get("href", "") for a in soup.find_all("a", href=re.compile(r"^tel:", re.I))]
-        digits_gbp = re.sub(r"\D", "", gbp_phone)[-7:] if gbp_phone else ""
-        phone_on_site = bool(digits_gbp and any(digits_gbp in re.sub(r"\D", "", t) for t in tel_links))
+        gbp_digits = self._normalize_phone(gbp_phone)
+        site_digits = [self._normalize_phone(t) for t in tel_links]
+        gbp_suffix = gbp_digits[-7:] if len(gbp_digits) >= 7 else gbp_digits
+        phone_on_site = bool(gbp_suffix and any(gbp_suffix in sd for sd in site_digits))
+        visible_text = soup.get_text(" ", strip=True)
+        phone_in_text = bool(gbp_suffix and gbp_suffix in re.sub(r"\D", "", visible_text))
+        phone_found = phone_on_site or phone_in_text
         checks.append({
             "title": "Phone Consistency (NAP Match)",
-            "status": "strong" if phone_on_site else "needs_work",
-            "evidence": f"GBP phone ({gbp_phone}) matches website tel: link." if phone_on_site else (
-                f"GBP lists {gbp_phone}, but no matching clickable tel: link was found on website." if gbp_phone else "No phone number verified across GBP and website."
+            "status": "strong" if phone_found else "needs_work",
+            "evidence": (
+                f"GBP phone ({gbp_phone}) matches website tel: link." if phone_on_site
+                else f"GBP phone ({gbp_phone}) found in page text." if phone_in_text
+                else (f"GBP lists {gbp_phone}, but no matching phone found on website." if gbp_phone else "No phone number verified across GBP and website.")
             ),
             "impact": "Consistent Name, Address & Phone (NAP) builds local Map Pack trust.",
+            "source": "html",
         })
 
         # 4. Opening Hours & Photos
@@ -769,10 +789,18 @@ class WebsiteAuditScanner:
         text_words = len(soup.get_text(" ", strip=True).split())
         forms = soup.find_all("form")
         tel_links = soup.find_all("a", href=re.compile(r"^tel:", re.I))
+        iframes = soup.find_all("iframe")
+        has_review_iframe = any(re.search(r"review|testimonial|rating|feedback", str(iframe.get("src", "")), re.I) for iframe in iframes)
         has_whatsapp = bool(re.search(r"(wa\.me/|api\.whatsapp\.com|whatsapp)", html, re.I))
         has_chat = bool(re.search(r"(tawk\.to|crisp\.chat|intercom|tidio|livechatinc|zendesk)", html, re.I))
         has_booking = bool(re.search(r"(calendly|fresha|acuityscheduling|booksy|mindbody|opentable|/book|/booking|/appointment)", html, re.I))
-        has_testimonials = bool(re.search(r"(testimonial|reviews|what our clients|what guests say|rated 5)", html, re.I))
+        has_testimonials = bool(
+            re.search(r"(testimonial|reviews|what our clients|what guests say|rated 5|customer feedback|guest experiences|what people say)", html, re.I)
+            or soup.find("blockquote")
+            or soup.find("q")
+            or soup.find("figure")
+            or any(re.search(r"review|testimonial|rating|star", str(el.get("aria-label", "")), re.I) for el in soup.find_all(attrs={"aria-label": True}))
+        )
         has_privacy = bool(soup.find("a", href=re.compile(r"privacy", re.I)))
         has_viewport = bool(soup.find("meta", attrs={"name": re.compile("^viewport$", re.I)}))
 
@@ -781,6 +809,7 @@ class WebsiteAuditScanner:
             "status": "strong" if len(forms) > 0 else "priority",
             "evidence": f"Found {len(forms)} lead/enquiry form(s) on homepage." if forms else "No lead capture form detected on homepage.",
             "impact": "Visitors need an immediate, low-friction way to request pricing or availability.",
+            "source": "html",
         })
 
         checks.append({
@@ -788,6 +817,7 @@ class WebsiteAuditScanner:
             "status": "strong" if len(tel_links) > 0 else "priority",
             "evidence": f"Found {len(tel_links)} clickable tel: link(s)." if tel_links else "No clickable tel: phone link found on homepage.",
             "impact": "Mobile visitors expect to tap your phone number and call in one second.",
+            "source": "html",
         })
 
         checks.append({
@@ -810,10 +840,38 @@ class WebsiteAuditScanner:
 
         checks.append({
             "title": "On-Page Social Proof & Testimonials",
-            "status": "strong" if has_testimonials else "needs_work",
-            "evidence": "Customer testimonial / review section detected." if has_testimonials else "No explicit customer testimonials displayed on homepage.",
+            "status": "strong" if (has_testimonials or has_review_iframe) else "needs_work",
+            "evidence": (
+                "Customer testimonial / review section detected." if has_testimonials
+                else "Review/testimonial widget detected in iframe." if has_review_iframe
+                else "No explicit customer testimonials displayed on homepage."
+            ),
             "impact": "Displaying your 5-star reviews next to CTAs significantly boosts conversion rate.",
+            "source": "html",
         })
+
+        # Embedded widgets / iframes awareness
+        if iframes:
+            widget_types = []
+            for iframe in iframes:
+                src = str(iframe.get("src", "")).lower()
+                if "youtube" in src or "vimeo" in src:
+                    widget_types.append("video")
+                elif "map" in src or "google.com/maps" in src:
+                    widget_types.append("map")
+                elif "review" in src or "testimonial" in src:
+                    widget_types.append("review-widget")
+                elif "chat" in src or "tawk" in src or "crisp" in src:
+                    widget_types.append("chat")
+                else:
+                    widget_types.append("embed")
+            checks.append({
+                "title": "Embedded Widgets & Iframes",
+                "status": "strong",
+                "evidence": f"Found {len(iframes)} iframe(s): {', '.join(set(widget_types))}.",
+                "impact": "Third-party widgets (booking, reviews, maps) may render content not visible in raw HTML.",
+                "source": "html",
+            })
 
         checks.append({
             "title": "Mobile Viewport & Content Depth",
