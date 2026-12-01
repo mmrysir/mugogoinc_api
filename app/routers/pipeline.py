@@ -149,7 +149,7 @@ def _build_pipeline(bu: BusinessUnit, audit: Optional[AuditLead]) -> dict:
         {"id": "header_hierarchy", "title": "Header Hierarchy", "status": _check_status("header_hierarchy"), "source": "Crawler Sync", "detail": "Semantic heading structure evaluated", "technical_data": "H1-H6 heading outline"},
         {"id": "meta_opengraph", "title": "Meta & OpenGraph Tags", "status": _check_status("meta_opengraph"), "source": "Crawler Sync", "detail": "Meta description and OG tags evaluated", "technical_data": "Social sharing metadata"},
         {"id": "business_email_auth", "title": "Business Email Auth (SPF/DKIM/DMARC)", "status": milestones.get("business_email_auth", {}).get("status", "missing"), "source": "Manual", "detail": milestones.get("business_email_auth", {}).get("detail", "SPF / DKIM / DMARC unverified"), "technical_data": "Email authentication records"},
-        {"id": "gsc_oauth", "title": "Google Search Console", "status": "connected" if bu.gsc_connected else milestones.get("gsc_oauth", {}).get("status", "missing"), "source": "API", "detail": "GSC connected" if bu.gsc_connected else milestones.get("gsc_oauth", {}).get("detail", "Google Search Console not connected"), "technical_data": "Search Console OAuth integration"},
+        {"id": "gsc_oauth", "title": "Google Search Console", "status": "connected" if bool(getattr(bu, "gsc_refresh_token", None)) else milestones.get("gsc_oauth", {}).get("status", "missing"), "source": "API", "detail": "GSC connected" if bool(getattr(bu, "gsc_refresh_token", None)) else milestones.get("gsc_oauth", {}).get("detail", "Google Search Console not connected"), "technical_data": "Search Console OAuth integration"},
     ]
 
     # Stage 3: Socials & Pixels
@@ -208,20 +208,16 @@ async def get_pipeline(
 ) -> dict:
     org, bu = await _load_org_and_bu(org_id, unit_id, db, current_user)
 
-    try:
-        # Load latest audit
-        audit_result = await db.execute(
-            select(AuditLead)
-            .where(AuditLead.business_unit_id == unit_id)
-            .order_by(AuditLead.created_at.desc())
-            .limit(1)
-        )
-        latest_audit = audit_result.scalar_one_or_none()
+    # Load latest audit
+    audit_result = await db.execute(
+        select(AuditLead)
+        .where(AuditLead.business_unit_id == unit_id)
+        .order_by(AuditLead.created_at.desc())
+        .limit(1)
+    )
+    latest_audit = audit_result.scalar_one_or_none()
 
-        return _build_pipeline(bu, latest_audit)
-    except Exception as e:
-        import traceback
-        raise HTTPException(status_code=500, detail=f"Pipeline error: {type(e).__name__}: {str(e)[:500]}")
+    return _build_pipeline(bu, latest_audit)
 
 
 @router.patch("/pipeline/milestones/{milestone_key}")
