@@ -316,7 +316,10 @@ async def get_pipeline(
     # Auto-verify DNS & email milestones via live checks
     pipeline = _load_pipeline(bu)
     pipeline = _auto_verify_milestones(bu, pipeline)
-    bu.digital_presence_pipeline = pipeline
+    bu.digital_presence_pipeline = dict(pipeline)
+
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(bu, "digital_presence_pipeline")
 
     # Load latest audit
     audit_result = await db.execute(
@@ -390,14 +393,13 @@ async def update_milestone(
 
     # Auto-verify both DNS and email on any milestone update (full refresh)
     pipeline = _auto_verify_milestones(bu, pipeline)
-    bu.digital_presence_pipeline = pipeline
+    bu.digital_presence_pipeline = dict(pipeline)  # force new object
+
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(bu, "digital_presence_pipeline")
 
     await db.commit()
     await db.refresh(bu)
-
-    # Debug: check domain and dns result
-    _debug_domain = _extract_domain(bu)
-    _debug_dns = _live_dns_check(_debug_domain) if _debug_domain else "no domain"
 
     # Rebuild full pipeline response
     audit_result = await db.execute(
@@ -408,7 +410,6 @@ async def update_milestone(
     )
     latest_audit = audit_result.scalar_one_or_none()
     result = _build_pipeline(bu, latest_audit)
-    result["_debug"] = {"domain": _debug_domain, "dns_check": _debug_dns, "saved_pipeline": bu.digital_presence_pipeline}
     return result
 
 
@@ -461,7 +462,11 @@ async def dispatch_alert(
 
     # Update last dispatched
     pipeline["alerts_config"]["last_dispatched_at"] = datetime.now(timezone.utc).isoformat()
-    bu.digital_presence_pipeline = pipeline
+    bu.digital_presence_pipeline = dict(pipeline)
+
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(bu, "digital_presence_pipeline")
+
     await db.commit()
 
     return {
