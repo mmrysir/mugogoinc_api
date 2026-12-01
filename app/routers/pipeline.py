@@ -208,16 +208,20 @@ async def get_pipeline(
 ) -> dict:
     org, bu = await _load_org_and_bu(org_id, unit_id, db, current_user)
 
-    # Load latest audit
-    audit_result = await db.execute(
-        select(AuditLead)
-        .where(AuditLead.business_unit_id == unit_id)
-        .order_by(AuditLead.created_at.desc())
-        .limit(1)
-    )
-    latest_audit = audit_result.scalar_one_or_none()
+    try:
+        # Load latest audit
+        audit_result = await db.execute(
+            select(AuditLead)
+            .where(AuditLead.business_unit_id == unit_id)
+            .order_by(AuditLead.created_at.desc())
+            .limit(1)
+        )
+        latest_audit = audit_result.scalar_one_or_none()
 
-    return _build_pipeline(bu, latest_audit)
+        return _build_pipeline(bu, latest_audit)
+    except Exception as e:
+        import traceback
+        raise HTTPException(status_code=500, detail=f"Pipeline error: {type(e).__name__}: {str(e)[:500]}")
 
 
 @router.patch("/pipeline/milestones/{milestone_key}")
