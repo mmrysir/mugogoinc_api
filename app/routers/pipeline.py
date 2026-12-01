@@ -408,7 +408,7 @@ async def update_milestone(
     )
     latest_audit = audit_result.scalar_one_or_none()
     result = _build_pipeline(bu, latest_audit)
-    result["_debug"] = {"domain": _debug_domain, "dns_check": _debug_dns}
+    result["_debug"] = {"domain": _debug_domain, "dns_check": _debug_dns, "saved_pipeline": bu.digital_presence_pipeline}
     return result
 
 
