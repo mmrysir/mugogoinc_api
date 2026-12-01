@@ -395,6 +395,10 @@ async def update_milestone(
     await db.commit()
     await db.refresh(bu)
 
+    # Debug: check domain and dns result
+    _debug_domain = _extract_domain(bu)
+    _debug_dns = _live_dns_check(_debug_domain) if _debug_domain else "no domain"
+
     # Rebuild full pipeline response
     audit_result = await db.execute(
         select(AuditLead)
@@ -403,7 +407,9 @@ async def update_milestone(
         .limit(1)
     )
     latest_audit = audit_result.scalar_one_or_none()
-    return _build_pipeline(bu, latest_audit)
+    result = _build_pipeline(bu, latest_audit)
+    result["_debug"] = {"domain": _debug_domain, "dns_check": _debug_dns}
+    return result
 
 
 class DispatchAlertRequest(BaseModel):
