@@ -36,6 +36,7 @@ class BusinessUnitUpdate(BaseModel):
     google_business_rating: Optional[float] = None
     google_business_review_count: Optional[int] = None
     digital_footprint_metrics: Optional[Union[Dict[str, Any], str]] = None
+    digital_presence_pipeline: Optional[Dict[str, Any]] = None
     target_country: Optional[str] = Field(None, max_length=10)
     target_language: Optional[str] = Field(None, max_length=10)
     # Audit profile fields (additive, nullable)
@@ -73,6 +74,7 @@ class BusinessUnitResponse(BaseModel):
     google_business_rating: Optional[float] = None
     google_business_review_count: Optional[int] = None
     digital_footprint_metrics: Optional[Union[Dict[str, Any], str]] = None
+    digital_presence_pipeline: Optional[Dict[str, Any]] = None
     target_country: Optional[str] = "2404"
     target_language: Optional[str] = "1000"
     # GSC fields — raw tokens are NEVER exposed; only derived booleans / cached data
@@ -125,6 +127,7 @@ class BusinessUnitResponse(BaseModel):
                 "google_business_rating": getattr(data, "google_business_rating", None),
                 "google_business_review_count": getattr(data, "google_business_review_count", None),
                 "digital_footprint_metrics": getattr(data, "digital_footprint_metrics", None),
+                "digital_presence_pipeline": getattr(data, "digital_presence_pipeline", None),
                 "target_country": getattr(data, "target_country", "2404"),
                 "target_language": getattr(data, "target_language", "1000"),
                 "gsc_site_url": getattr(data, "gsc_site_url", None),

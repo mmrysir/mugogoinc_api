@@ -64,6 +64,8 @@ class BusinessUnit(Base):
     google_business_rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     google_business_review_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     digital_footprint_metrics: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True, default=dict)
+    # ── Digital Presence Pipeline (JSONB, lifecycle tracker) ──────────────────
+    digital_presence_pipeline: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
     # ── Google Search Console OAuth & Telemetry ───────────────────────────────
     gsc_site_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
