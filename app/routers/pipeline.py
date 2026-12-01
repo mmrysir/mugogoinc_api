@@ -117,8 +117,8 @@ def _build_pipeline(bu: BusinessUnit, audit: Optional[AuditLead]) -> dict:
     if audit and isinstance(audit.report_data, dict):
         report = audit.report_data
         audit_synced_at = audit.created_at.isoformat() if audit.created_at else None
-        ad = report.get("agent_diagnostic", {}) or {}
-        for pillar in (ad.get("pillars") or []):
+        pillars = report.get("pillars") or (report.get("agent_diagnostic") or {}).get("pillars") or []
+        for pillar in pillars:
             for check in (pillar.get("checks") or []):
                 title = check.get("title", "")
                 audit_checks[title] = check.get("status", "needs_work")
