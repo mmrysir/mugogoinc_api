@@ -68,6 +68,111 @@ def _status_from_check(status: str) -> str:
     return "missing"
 
 
+def _extract_domain(bu: BusinessUnit) -> Optional[str]:
+    """Extract a clean domain from the BU's website URL."""
+    url = bu.website_url or bu.primary_url
+    if not url:
+        return None
+    # Strip protocol and path
+    domain = url.strip()
+    if "://" in domain:
+        domain = domain.split("://", 1)[1]
+    domain = domain.split("/", 1)[0]
+    if domain.startswith("www."):
+        domain = domain[4:]
+    return domain or None
+
+
+def _live_dns_check(domain: str) -> dict:
+    """Perform a live DNS resolution check with 2s timeout."""
+    import socket
+
+    result = {"status": "missing", "detail": "DNS resolution failed"}
+    try:
+        socket.setdefaulttimeout(2.0)
+        ip = socket.gethostbyname(domain)
+        result = {"status": "verified", "detail": f"Resolved live IP: {ip}"}
+    except Exception as e:
+        result = {"status": "missing", "detail": f"DNS resolution failed: {str(e)[:80]}"}
+    finally:
+        socket.setdefaulttimeout(None)
+    return result
+
+
+def _live_email_auth_check(domain: str) -> dict:
+    """Check MX and TXT records for SPF and DMARC."""
+    try:
+        import dns.resolver
+
+        resolver = dns.resolver.Resolver()
+        resolver.timeout = 2.0
+        resolver.lifetime = 2.0
+
+        has_spf = False
+        has_dmarc = False
+
+        # Check TXT records on domain for SPF
+        try:
+            answers = resolver.resolve(domain, "TXT")
+            for rdata in answers:
+                txt = rdata.to_text().strip('"')
+                if "v=spf1" in txt.lower():
+                    has_spf = True
+        except Exception:
+            pass
+
+        # Check TXT records on _dmarc.domain for DMARC
+        try:
+            answers = resolver.resolve(f"_dmarc.{domain}", "TXT")
+            for rdata in answers:
+                txt = rdata.to_text().strip('"')
+                if "v=dmarc1" in txt.lower():
+                    has_dmarc = True
+        except Exception:
+            pass
+
+        if has_spf and has_dmarc:
+            return {"status": "verified", "detail": "SPF & DMARC records verified live"}
+        elif has_spf:
+            return {"status": "needs_review", "detail": "SPF active • DMARC record missing"}
+        else:
+            return {"status": "missing", "detail": "No SPF or DMARC records found"}
+    except Exception as e:
+        return {"status": "missing", "detail": f"Email auth check failed: {str(e)[:80]}"}
+
+
+def _auto_verify_milestones(bu: BusinessUnit, pipeline: dict) -> dict:
+    """Auto-verify dns_propagation and business_email_auth using live checks."""
+    domain = _extract_domain(bu)
+    if not domain:
+        return pipeline
+
+    milestones = pipeline.get("milestones", {})
+
+    # DNS propagation
+    if "dns_propagation" in milestones:
+        dns_result = _live_dns_check(domain)
+        milestones["dns_propagation"] = {
+            "status": dns_result["status"],
+            "detail": dns_result["detail"],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "Auto-DNS",
+        }
+
+    # Email auth
+    if "business_email_auth" in milestones:
+        email_result = _live_email_auth_check(domain)
+        milestones["business_email_auth"] = {
+            "status": email_result["status"],
+            "detail": email_result["detail"],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "source": "Auto-DNS",
+        }
+
+    pipeline["milestones"] = milestones
+    return pipeline
+
+
 def _load_pipeline(bu: BusinessUnit) -> dict:
     raw = bu.digital_presence_pipeline
     if isinstance(raw, str):
@@ -208,6 +313,11 @@ async def get_pipeline(
 ) -> dict:
     org, bu = await _load_org_and_bu(org_id, unit_id, db, current_user)
 
+    # Auto-verify DNS & email milestones via live checks
+    pipeline = _load_pipeline(bu)
+    pipeline = _auto_verify_milestones(bu, pipeline)
+    bu.digital_presence_pipeline = pipeline
+
     # Load latest audit
     audit_result = await db.execute(
         select(AuditLead)
@@ -217,7 +327,10 @@ async def get_pipeline(
     )
     latest_audit = audit_result.scalar_one_or_none()
 
-    return _build_pipeline(bu, latest_audit)
+    result = _build_pipeline(bu, latest_audit)
+    # Persist auto-verified milestones
+    await db.commit()
+    return result
 
 
 @router.patch("/pipeline/milestones/{milestone_key}")
@@ -235,11 +348,48 @@ async def update_milestone(
     if milestone_key not in pipeline["milestones"]:
         raise HTTPException(status_code=404, detail=f"Unknown milestone: {milestone_key}")
 
-    pipeline["milestones"][milestone_key] = {
-        "status": payload.status,
-        "detail": payload.detail or pipeline["milestones"][milestone_key].get("detail", ""),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    # Auto-verify DNS & email milestones via live checks
+    if milestone_key == "dns_propagation":
+        domain = _extract_domain(bu)
+        if domain:
+            dns_result = _live_dns_check(domain)
+            pipeline["milestones"][milestone_key] = {
+                "status": dns_result["status"],
+                "detail": dns_result["detail"],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "source": "Auto-DNS",
+            }
+        else:
+            pipeline["milestones"][milestone_key] = {
+                "status": payload.status,
+                "detail": payload.detail or "No domain configured",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+    elif milestone_key == "business_email_auth":
+        domain = _extract_domain(bu)
+        if domain:
+            email_result = _live_email_auth_check(domain)
+            pipeline["milestones"][milestone_key] = {
+                "status": email_result["status"],
+                "detail": email_result["detail"],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "source": "Auto-DNS",
+            }
+        else:
+            pipeline["milestones"][milestone_key] = {
+                "status": payload.status,
+                "detail": payload.detail or "No domain configured",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+    else:
+        pipeline["milestones"][milestone_key] = {
+            "status": payload.status,
+            "detail": payload.detail or pipeline["milestones"][milestone_key].get("detail", ""),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    # Auto-verify both DNS and email on any milestone update (full refresh)
+    pipeline = _auto_verify_milestones(bu, pipeline)
     bu.digital_presence_pipeline = pipeline
 
     await db.commit()
