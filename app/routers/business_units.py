@@ -631,6 +631,14 @@ async def refresh_competitive_intelligence(
     if not bu:
         raise HTTPException(status_code=404, detail="Business Unit not found.")
 
+    # Validate Google Category / Industry presence before running CI
+    category = getattr(bu, "google_category", None) or getattr(bu, "industry", None)
+    if not category:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Validation Error: Google Category or Industry is missing. Please update your business unit profile before running competitive intelligence.",
+        )
+
     from app.services.competitors import is_cache_valid, run_competitive_semantic_module
 
     # Effective scope — Google Places (New) hard-caps radius at 50km
