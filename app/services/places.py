@@ -120,6 +120,7 @@ async def fetch_place_details_from_url(url: str) -> Optional[Dict[str, Any]]:
             }
         try:
             resp = await client.post(search_url, json=payload, headers=headers)
+            logger.info(f"PLACES API RAW RESPONSE: {resp.status_code} - {resp.text[:500]}...")
             if resp.status_code != 200:
                 logger.warning("[PLACES_API] Text Search failed: %d - %s", resp.status_code, resp.text[:200])
                 return None
@@ -226,6 +227,7 @@ async def fetch_google_place_details(
             }
             try:
                 resp = await client.get(url, headers=headers)
+                logger.info(f"PLACES API RAW RESPONSE: {resp.status_code} - {resp.text[:500]}...")
                 if resp.status_code == 200:
                     data = resp.json()
                     display_name = data.get("displayName", {})

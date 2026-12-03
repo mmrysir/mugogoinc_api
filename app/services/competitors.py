@@ -71,6 +71,7 @@ async def fetch_scoped_competitors(
     async with httpx.AsyncClient(timeout=15.0) as client:
         try:
             resp = await client.post(PLACES_TEXT_SEARCH_URL, json=payload, headers=headers)
+            logger.info(f"PLACES API RAW RESPONSE: {resp.status_code} - {resp.text[:500]}...")
             resp.raise_for_status()
             places = resp.json().get("places", [])
         except Exception as e:

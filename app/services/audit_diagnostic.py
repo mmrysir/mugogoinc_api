@@ -338,6 +338,7 @@ class WebsiteAuditScanner:
             body["locationBias"] = location_bias
         try:
             res = await client.post(self.PLACES_TEXT_SEARCH_URL, headers=headers, json=body, timeout=15.0)
+            logger.info(f"PLACES API RAW RESPONSE: {res.status_code} - {res.text[:500]}...")
             if res.status_code == 200:
                 return res.json().get("places", []) or []
             logger.warning(f"Places API (New) returned {res.status_code}: {res.text[:300]}")
@@ -361,6 +362,7 @@ class WebsiteAuditScanner:
         }
         try:
             res = await client.get(url, headers=headers, timeout=15.0)
+            logger.info(f"PLACES API RAW RESPONSE: {res.status_code} - {res.text[:500]}...")
             if res.status_code == 200:
                 return res.json()
             logger.warning("Places Details (New) for %s returned %d", place_id, res.status_code)
