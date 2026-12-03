@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -14,6 +15,33 @@ from app.services.semantic_nlp import analyze_review_corpus
 logger = logging.getLogger("mugogo.competitors")
 
 PLACES_TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
+
+CACHE_TTL_DAYS = 7
+GOOGLE_PLACES_MAX_RADIUS_M = 50_000.0  # Google Places API (New) hard ceiling
+GOOGLE_PLACES_MAX_RESULTS = 20
+
+
+def is_cache_valid(
+    cached_snapshot: Optional[Dict[str, Any]],
+    requested_radius_km: float,
+    requested_rivals: int,
+) -> bool:
+    """Return True if cached snapshot is under the 7-day TTL AND params match."""
+    if not cached_snapshot or not cached_snapshot.get("last_fetched_at"):
+        return False
+    try:
+        last_fetched = datetime.fromisoformat(str(cached_snapshot["last_fetched_at"]).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if last_fetched.tzinfo is None:
+        last_fetched = last_fetched.replace(tzinfo=timezone.utc)
+    is_fresh = (datetime.now(timezone.utc) - last_fetched) < timedelta(days=CACHE_TTL_DAYS)
+    cached_params = cached_snapshot.get("search_params") or {}
+    params_match = (
+        float(cached_params.get("radius_km") or 0) == float(requested_radius_km)
+        and int(cached_params.get("rivals_count") or 0) == int(requested_rivals)
+    )
+    return bool(is_fresh and params_match)
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
@@ -79,6 +107,8 @@ async def fetch_scoped_competitors(
             return []
 
     competitors = []
+    negative_reviews_pool: List[str] = []
+
     for p in places:
         pid = p.get("id")
         if exclude_place_id and pid == exclude_place_id:
@@ -90,15 +120,30 @@ async def fetch_scoped_competitors(
             {"text": rev.get("text", {}).get("text", ""), "rating": rev.get("rating", 3)}
             for rev in p.get("reviews", [])
         ]
+        low_rated_reviews = [
+            {
+                "rating": rev.get("rating"),
+                "text": rev.get("text", {}).get("text", ""),
+                "publishTime": rev.get("publishTime"),
+            }
+            for rev in p.get("reviews", [])
+            if (rev.get("rating") or 5) <= 3 and (rev.get("text") or {}).get("text")
+        ]
+        for r in low_rated_reviews:
+            text = (r.get("text") or "").strip()
+            if text and text not in negative_reviews_pool:
+                negative_reviews_pool.append(text)
 
         competitors.append(
             {
                 "place_id": pid,
                 "name": (p.get("displayName") or {}).get("text", "Unknown Competitor"),
+                "address": p.get("formattedAddress"),
                 "distance_meters": haversine_meters(lat or 0, lng or 0, c_lat, c_lng),
                 "rating": p.get("rating", 0.0),
                 "review_count": p.get("userRatingCount", 0),
                 "reviews": raw_reviews,
+                "low_rated_reviews": low_rated_reviews,
                 "semantic_analysis": analyze_review_corpus(raw_reviews),
             }
         )
@@ -109,7 +154,11 @@ async def fetch_scoped_competitors(
     return competitors
 
 
-async def run_competitive_semantic_module(bu: Any) -> dict:
+async def run_competitive_semantic_module(
+    bu: Any,
+    radius_meters: Optional[int] = None,
+    limit: Optional[int] = None,
+) -> dict:
     """Run competitor fetch + NLP + pillar rollup for a business unit.
 
     Returns the updated digital_footprint_metrics snapshot fragment.
@@ -132,8 +181,8 @@ async def run_competitive_semantic_module(bu: Any) -> dict:
             # fall back to text search with city
             pass
 
-    radius = getattr(bu, "search_radius_meters", 10000) or 10000
-    limit = getattr(bu, "competitor_limit", 5) or 5
+    radius = radius_meters if radius_meters is not None else (getattr(bu, "search_radius_meters", 10000) or 10000)
+    limit = limit if limit is not None else (getattr(bu, "competitor_limit", 5) or 5)
     industry = getattr(bu, "industry", "business") or "business"
     city = getattr(bu, "city", "") or ""
 
@@ -297,11 +346,32 @@ async def run_competitive_semantic_module(bu: Any) -> dict:
                 "sentiment_compound": c.get("semantic_analysis", {}).get("compound", 0.0),
                 "top_advantage": (c.get("semantic_analysis", {}).get("strengths") or [None])[0],
                 "top_vulnerability": (c.get("semantic_analysis", {}).get("vulnerabilities") or [None])[0],
+                "low_rated_reviews": c.get("low_rated_reviews") or [],
             }
         )
 
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    negative_reviews_pool: List[str] = []
+    for c in competitors:
+        for r in (c.get("low_rated_reviews") or []):
+            text = (r.get("text") or "").strip()
+            if text and text not in negative_reviews_pool:
+                negative_reviews_pool.append(text)
+
+    pain_points: List[str] = []
+    for rp in negative_reviews_pool[:25]:
+        rp_text = (rp or "").strip()
+        if rp_text and rp_text not in pain_points:
+            pain_points.append(rp_text[:140])
+
     snapshot = {
-        "audited_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
+        "audited_at": now_iso,
+        "last_fetched_at": now_iso,
+        "search_params": {
+            "radius_km": round(radius / 1000.0, 1) if radius else 10.0,
+            "rivals_count": limit,
+        },
         "scope_config": {
             "search_radius_meters": radius,
             "competitor_limit": limit,
@@ -318,7 +388,7 @@ async def run_competitive_semantic_module(bu: Any) -> dict:
             "pitch_bullets": pitch_bullets,
         },
         "semantic_intelligence": {
-            "status": "fallback_insufficient_corpus" if corpus_insufficient else "ok",
+            "status": "fetch_unavailable" if not competitors else ("fallback_insufficient_corpus" if corpus_insufficient else "ok"),
             "client_sentiment": client_sentiment,
             "market_avg_sentiment": {
                 "compound": market_avg,
@@ -333,6 +403,8 @@ async def run_competitive_semantic_module(bu: Any) -> dict:
             "competitor_vulnerabilities": competitor_vulnerabilities,
         },
         "competitor_matrix": clean_competitors,
+        "competitors": competitors,
+        "pain_points": pain_points,
     }
 
     # Persist to digital_footprint_metrics

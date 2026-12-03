@@ -13,7 +13,7 @@ from app.routers.auth import get_current_user
 from app.models.audit import AuditLead
 from app.models.business_unit import BusinessUnit
 from app.models.organization import Organization
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from app.models.tenant_channels import AgentOrgAssignment
 from app.models.user import User, UserRole
 from app.schemas.business_unit import (
@@ -609,17 +609,19 @@ async def sync_google_business_profile(
 # ── Competitive Scope Refresh ─────────────────────────────────────────────────
 
 
-class ScopeRefreshRequest(BaseModel):
-    search_radius_meters: int = 10000
-    competitor_limit: int = 5
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
+class CompetitorRefreshRequest(BaseModel):
+    radius_km: Optional[float] = Field(default=10.0, ge=1.0, le=100.0)
+    rivals_count: Optional[int] = Field(default=5, ge=1, le=20)
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    search_query: Optional[str] = None
+    force_refresh: bool = False
 
 
 @router.post("/{bu_id}/competitors/refresh")
 async def refresh_competitive_intelligence(
     bu_id: str,
-    payload: ScopeRefreshRequest,
+    payload: CompetitorRefreshRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
@@ -629,25 +631,75 @@ async def refresh_competitive_intelligence(
     if not bu:
         raise HTTPException(status_code=404, detail="Business Unit not found.")
 
-    # Persist updated scope settings
-    bu.search_radius_meters = payload.search_radius_meters
-    bu.competitor_limit = payload.competitor_limit
-    if payload.latitude is not None:
-        bu.latitude = payload.latitude
-    if payload.longitude is not None:
-        bu.longitude = payload.longitude
+    from app.services.competitors import is_cache_valid, run_competitive_semantic_module
 
-    from app.services.competitors import run_competitive_semantic_module
+    # Effective scope — Google Places (New) hard-caps radius at 50km
+    effective_radius_km = min(float(payload.radius_km or 10.0), 50.0)
+    effective_rivals = min(int(payload.rivals_count or 5), 20)
+    effective_radius_meters = int(round(min(float(payload.radius_km or 10.0), 50.0) * 1000.0))
 
-    # Debug: resolve lat/lng
-    _debug_lat = bu.latitude
-    _debug_lng = bu.longitude
-    _debug_place = bu.google_business_place_id
+    # Load cached competitive snapshot from digital_footprint_metrics JSONB
+    cached_snapshot: Optional[dict] = None
+    existing_footprint = bu.digital_footprint_metrics
+    if isinstance(existing_footprint, str):
+        try:
+            existing_footprint = __import__("json").loads(existing_footprint)
+        except Exception:
+            existing_footprint = None
+    if isinstance(existing_footprint, dict):
+        candidate = existing_footprint.get("competitive_intelligence")
+        if isinstance(candidate, dict):
+            cached_snapshot = candidate
+    cached_competitors: list = list((cached_snapshot or {}).get("competitor_matrix") or (cached_snapshot or {}).get("competitors") or []) if cached_snapshot else []
+
+    # 1. Serve from 7-day TTL cache when valid and not forced
+    if not payload.force_refresh and is_cache_valid(cached_snapshot, effective_radius_km, effective_rivals):
+        return {
+            "status": "success",
+            "cache_status": "hit",
+            "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
+            "radius_used_km": effective_radius_km,
+            "data": cached_competitors,
+        }
+
+    # 2. Persist updated scope settings
+    bu.search_radius_meters = effective_radius_meters
+    bu.competitor_limit = effective_rivals
+    if payload.lat is not None:
+        bu.latitude = payload.lat
+    if payload.lng is not None:
+        bu.longitude = payload.lng
+
+    # 3. Live Google Places fetch + semantic rollup
     try:
-        updated_metrics = await run_competitive_semantic_module(bu)
+        updated_metrics = await run_competitive_semantic_module(
+            bu,
+            radius_meters=effective_radius_meters,
+            limit=effective_rivals,
+        )
     except Exception as e:
-        import traceback
-        raise HTTPException(status_code=500, detail=f"Module error: {type(e).__name__}: {str(e)[:500]}")
+        if cached_snapshot and cached_competitors:
+            return {
+                "status": "partial_success",
+                "cache_status": "stale_fallback",
+                "warning": "Upstream Places API unavailable; serving last cached snapshot.",
+                "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
+                "data": cached_competitors,
+            }
+        raise HTTPException(status_code=502, detail=f"Competitor fetch failed with no cached fallback: {type(e).__name__}: {str(e)[:500]}")
+
+    # 4. Never overwrite cache with a failed upstream fetch
+    if (updated_metrics or {}).get("semantic_intelligence", {}).get("status") == "fetch_unavailable":
+        if cached_snapshot and cached_competitors:
+            return {
+                "status": "partial_success",
+                "cache_status": "stale_fallback",
+                "warning": "Upstream Places API unavailable; serving last cached snapshot.",
+                "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
+                "data": cached_competitors,
+            }
+        raise HTTPException(status_code=502, detail="Competitor fetch failed and no cached fallback exists.")
+
     # Merge into digital_footprint_metrics
     existing = bu.digital_footprint_metrics
     if isinstance(existing, str):
@@ -663,7 +715,13 @@ async def refresh_competitive_intelligence(
     await db.commit()
     await db.refresh(bu)
 
-    return updated_metrics
+    return {
+        "status": "success",
+        "cache_status": "refreshed",
+        "last_fetched_at": updated_metrics.get("last_fetched_at"),
+        "radius_used_km": effective_radius_km,
+        "data": updated_metrics,
+    }
 
 
 @router.delete("/{bu_id}", status_code=status.HTTP_204_NO_CONTENT)
