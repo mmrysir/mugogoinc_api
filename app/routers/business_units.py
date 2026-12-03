@@ -610,8 +610,12 @@ async def sync_google_business_profile(
 
 
 class CompetitorRefreshRequest(BaseModel):
-    radius_km: Optional[float] = Field(default=10.0, ge=1.0, le=100.0)
-    rivals_count: Optional[int] = Field(default=5, ge=1, le=100)
+    # New contract (meters / count) per fix plan
+    radius: Optional[int] = Field(default=None, description="Radius in meters")
+    top_n: Optional[int] = Field(default=None, description="Number of top competitors")
+    # Extended / legacy fields
+    radius_km: Optional[float] = Field(default=None, ge=1.0, le=100.0)
+    rivals_count: Optional[int] = Field(default=None, ge=1, le=100)
     lat: Optional[float] = None
     lng: Optional[float] = None
     search_query: Optional[str] = None
@@ -642,9 +646,25 @@ async def refresh_competitive_intelligence(
     from app.services.competitors import is_cache_valid, run_competitive_semantic_module
 
     # Effective scope — Google Places (New) hard-caps radius at 50km
-    effective_radius_km = min(float(payload.radius_km or 10.0), 50.0)
-    effective_rivals = min(int(payload.rivals_count or 5), 100)
-    effective_radius_meters = int(round(min(float(payload.radius_km or 10.0), 50.0) * 1000.0))
+    if payload.radius is not None:
+        effective_radius_meters = min(int(payload.radius), 50000)
+        effective_radius_km = effective_radius_meters / 1000.0
+    elif payload.radius_km is not None:
+        effective_radius_km = min(float(payload.radius_km), 50.0)
+        effective_radius_meters = int(round(effective_radius_km * 1000.0))
+    else:
+        effective_radius_km = 10.0
+        effective_radius_meters = 10000
+
+    if payload.top_n is not None:
+        effective_rivals = min(max(int(payload.top_n), 1), 100)
+    elif payload.rivals_count is not None:
+        effective_rivals = min(max(int(payload.rivals_count), 1), 100)
+    else:
+        effective_rivals = 5
+
+    logger = __import__("logging").getLogger("mugogo.competitors")
+    logger.info("[CI Refresh] Unit: %s | Radius: %sm | Top N: %s", bu_id, effective_radius_meters, effective_rivals)
 
     # Load cached competitive snapshot from digital_footprint_metrics JSONB
     cached_snapshot: Optional[dict] = None
@@ -667,6 +687,7 @@ async def refresh_competitive_intelligence(
             "cache_status": "hit",
             "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
             "radius_used_km": effective_radius_km,
+            "count": len(cached_competitors),
             "data": cached_competitors,
         }
 
@@ -693,6 +714,7 @@ async def refresh_competitive_intelligence(
                 "cache_status": "stale_fallback",
                 "warning": "Upstream Places API unavailable; serving last cached snapshot.",
                 "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
+                "count": len(cached_competitors),
                 "data": cached_competitors,
             }
         raise HTTPException(status_code=502, detail=f"Competitor fetch failed with no cached fallback: {type(e).__name__}: {str(e)[:500]}")
@@ -705,6 +727,7 @@ async def refresh_competitive_intelligence(
                 "cache_status": "stale_fallback",
                 "warning": "Upstream Places API unavailable; serving last cached snapshot.",
                 "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
+                "count": len(cached_competitors),
                 "data": cached_competitors,
             }
         raise HTTPException(status_code=502, detail="Competitor fetch failed and no cached fallback exists.")
@@ -729,6 +752,7 @@ async def refresh_competitive_intelligence(
         "cache_status": "refreshed",
         "last_fetched_at": updated_metrics.get("last_fetched_at"),
         "radius_used_km": effective_radius_km,
+        "count": len((updated_metrics or {}).get("competitors") or []),
         "data": updated_metrics,
     }
 
