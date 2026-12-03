@@ -60,6 +60,7 @@ async def fetch_scoped_competitors(
     limit: int = 5,
     included_types: List[str] = None,
     city: str = "",
+    query: Optional[str] = None,
     exclude_place_id: str | None = None,
 ) -> List[Dict[str, Any]]:
     """Fetch scoped competitors using Places API (New) searchNearby."""
@@ -80,9 +81,12 @@ async def fetch_scoped_competitors(
         ),
     }
 
-    # Build text query from industry + city
-    industry = included_types[0] if included_types else "business"
-    query_text = f"{industry} in {city}".strip() if city else industry
+    # Build text query: prefer explicit normalized query, else derive from industry + city
+    if query and query.strip():
+        query_text = query.strip()
+    else:
+        industry = included_types[0] if included_types else "business"
+        query_text = f"{industry} in {city}".strip() if city else industry
 
     payload: Dict[str, Any] = {
         "textQuery": query_text,
@@ -115,6 +119,39 @@ async def fetch_scoped_competitors(
         if len(raw) >= limit:
             break
     return raw
+
+
+def build_google_places_query(business_unit: Any, payload_query: Optional[str] = None) -> str:
+    """Normalize internal categories into a high-yield Google Places search phrase."""
+    # 1. Use incoming payload query if explicitly provided
+    if payload_query and payload_query.strip():
+        return payload_query.strip()
+
+    # 2. Check stored default search query
+    stored_query = getattr(business_unit, "default_search_query", None)
+    if stored_query and str(stored_query).strip():
+        return str(stored_query).strip()
+
+    # 3. Normalize category/industry/name into a Google-friendly search phrase
+    raw_cat = (
+        getattr(business_unit, "industry", None)
+        or getattr(business_unit, "category", None)
+        or getattr(business_unit, "name", "local business")
+    )
+    base_term = str(raw_cat).split("-")[0].strip().lower()
+
+    if "tour" in base_term or "safari" in base_term or "travel" in base_term:
+        search_phrase = "tour operator"
+    elif "spa" in base_term or "massage" in base_term or "wellness" in base_term:
+        search_phrase = "spa wellness"
+    elif "restaurant" in base_term or "bantu" in base_term or "cafe" in base_term or "café" in base_term:
+        search_phrase = "restaurant dining"
+    else:
+        search_phrase = base_term
+
+    # Append regional anchor if available
+    region = getattr(business_unit, "city", None) or getattr(business_unit, "location_name", None) or "Zanzibar"
+    return f"{search_phrase} in {region}"
 
 
 def _letter_grade(score: int) -> str:
@@ -264,6 +301,7 @@ async def run_competitive_semantic_module(
     bu: Any,
     radius_meters: Optional[int] = None,
     limit: Optional[int] = None,
+    search_query: Optional[str] = None,
 ) -> dict:
     """Run competitor fetch + NLP + pillar rollup for a business unit.
 
@@ -311,6 +349,8 @@ async def run_competitive_semantic_module(
             except Exception:
                 pass
 
+    normalized_query = build_google_places_query(bu, search_query)
+
     competitors = await fetch_scoped_competitors(
         lat=lat,
         lng=lng,
@@ -318,6 +358,7 @@ async def run_competitive_semantic_module(
         limit=limit,
         included_types=[industry],
         city=city,
+        query=normalized_query,
         exclude_place_id=getattr(bu, "google_business_place_id", None),
     )
 

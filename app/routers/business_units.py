@@ -611,7 +611,7 @@ async def sync_google_business_profile(
 
 class CompetitorRefreshRequest(BaseModel):
     radius_km: Optional[float] = Field(default=10.0, ge=1.0, le=100.0)
-    rivals_count: Optional[int] = Field(default=5, ge=1, le=20)
+    rivals_count: Optional[int] = Field(default=5, ge=1, le=100)
     lat: Optional[float] = None
     lng: Optional[float] = None
     search_query: Optional[str] = None
@@ -635,7 +635,7 @@ async def refresh_competitive_intelligence(
 
     # Effective scope — Google Places (New) hard-caps radius at 50km
     effective_radius_km = min(float(payload.radius_km or 10.0), 50.0)
-    effective_rivals = min(int(payload.rivals_count or 5), 20)
+    effective_rivals = min(int(payload.rivals_count or 5), 100)
     effective_radius_meters = int(round(min(float(payload.radius_km or 10.0), 50.0) * 1000.0))
 
     # Load cached competitive snapshot from digital_footprint_metrics JSONB
@@ -676,6 +676,7 @@ async def refresh_competitive_intelligence(
             bu,
             radius_meters=effective_radius_meters,
             limit=effective_rivals,
+            search_query=payload.search_query,
         )
     except Exception as e:
         if cached_snapshot and cached_competitors:
