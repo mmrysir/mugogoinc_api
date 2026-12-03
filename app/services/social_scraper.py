@@ -66,3 +66,29 @@ async def audit_social_profile(platform: str, profile_url: Optional[str]) -> Dic
             }
     except Exception as e:
         return {"active": False, "url": clean_url, "error": str(e)}
+
+SOCIAL_PATTERNS = {
+    "instagram": r"https?://(?:www\.)?instagram\.com/[a-zA-Z0-9_.]+",
+    "facebook": r"https?://(?:www\.)?facebook\.com/[a-zA-Z0-9_.-]+",
+    "tiktok": r"https?://(?:www\.)?tiktok\.com/@[a-zA-Z0-9_.]+",
+    "linkedin": r"https?://(?:www\.)?linkedin\.com/(?:company|in)/[a-zA-Z0-9_-]+",
+}
+
+
+async def extract_competitor_socials(website_uri: str | None) -> dict:
+    """Lightweight async scraper to extract social links from a competitor homepage."""
+    if not website_uri:
+        return {}
+    socials = {}
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            resp = await client.get(website_uri, headers={"User-Agent": "Mozilla/5.0"})
+            if resp.status_code == 200:
+                html = resp.text
+                for platform, pattern in SOCIAL_PATTERNS.items():
+                    match = re.search(pattern, html, re.IGNORECASE)
+                    if match:
+                        socials[platform] = match.group(0)
+    except Exception:
+        pass
+    return socials

@@ -54,7 +54,13 @@ class Settings(BaseSettings):
     google_ads_login_customer_id: str | None = None
     google_ads_conversion_action_id: str = ""
     google_cloud_api_key: str = ""
+    google_places_api_key: str | None = None
     cpl_threshold_usd: float = 15.0
+
+    # ── Beam Contributor (OpenCode gateway) LLM ──────────────────────────────
+    opencode_api_key: str | None = None
+    opencode_base_url: str = "https://opencode.ai/inference/go/openai/v1"
+    ai_model_slug: str = "opencode-go/beam-contributor"
 
     # ── Google Search Console OAuth ──────────────────────────────────
     # Falls back to the shared Google Ads credentials if not separately specified.

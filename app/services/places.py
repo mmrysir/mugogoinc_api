@@ -80,7 +80,8 @@ def extract_coords_from_maps_url(url: str) -> Optional[tuple[float, float]]:
 
 def _api_key() -> Optional[str]:
     return (
-        (getattr(settings, "google_cloud_api_key", "") or "").strip()
+        (getattr(settings, "google_places_api_key", None) or "").strip()
+        or (getattr(settings, "google_cloud_api_key", "") or "").strip()
         or os.getenv("GOOGLE_PLACES_API_KEY", "").strip()
         or os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
         or None
@@ -277,4 +278,29 @@ async def fetch_google_place_details(
             except Exception as e:
                 logger.error("[PLACES_API] Legacy error: %s", e)
 
+    return None
+
+async def geocode_city_anchor(city: str) -> tuple[float, float] | None:
+    """Resolve a city name to lat/lng via Google Places Text Search."""
+    if not city:
+        return None
+    api_key = _api_key()
+    if not api_key:
+        return None
+    url = "https://places.googleapis.com/v1/places:searchText"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": "places.location",
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            resp = await client.post(url, json={"textQuery": city, "maxResultCount": 1}, headers=headers)
+            if resp.status_code == 200:
+                places = resp.json().get("places", [])
+                if places and "location" in places[0]:
+                    loc = places[0]["location"]
+                    return float(loc["latitude"]), float(loc["longitude"])
+        except Exception as e:
+            logger.warning("[PLACES_API] geocode failed for %s: %s", city, e)
     return None

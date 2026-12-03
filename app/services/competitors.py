@@ -16,6 +16,11 @@ logger = logging.getLogger("mugogo.competitors")
 
 PLACES_TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 
+class PlacesUpstreamError(Exception):
+    """Raised when the Google Places upstream call fails (non-200 or network error)."""
+    pass
+
+
 CACHE_TTL_DAYS = 7
 GOOGLE_PLACES_MAX_RADIUS_M = 50_000.0  # Google Places API (New) hard ceiling
 GOOGLE_PLACES_MAX_RESULTS = 20
@@ -75,9 +80,9 @@ async def fetch_scoped_competitors(
         "Content-Type": "application/json",
         "X-Goog-Api-Key": api_key,
         "X-Goog-FieldMask": (
-            "places.id,places.displayName,places.location,"
-            "places.rating,places.userRatingCount,places.reviews,"
-            "places.formattedAddress"
+            "places.id,places.displayName,places.formattedAddress,"
+            "places.location,places.rating,places.userRatingCount,"
+            "places.websiteUri,places.reviews"
         ),
     }
 
@@ -96,19 +101,16 @@ async def fetch_scoped_competitors(
         payload["locationBias"] = {
             "circle": {
                 "center": {"latitude": lat, "longitude": lng},
-                "radius": float(radius_meters),
+                "radius": float(min(max(radius_meters, 1000), 50000)),
             }
         }
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            resp = await client.post(PLACES_TEXT_SEARCH_URL, json=payload, headers=headers)
-            logger.info(f"PLACES API RAW RESPONSE: {resp.status_code} - {resp.text[:500]}...")
-            resp.raise_for_status()
-            places = resp.json().get("places", [])
-        except Exception as e:
-            logger.warning("[COMPETITORS] fetch failed: %s", e)
-            return []
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(PLACES_TEXT_SEARCH_URL, json=payload, headers=headers)
+        logger.info(f"PLACES API RAW RESPONSE: {resp.status_code} - {resp.text[:500]}...")
+        if resp.status_code != 200:
+            raise PlacesUpstreamError(f"Google Places API {resp.status_code}: {resp.text}")
+        places = resp.json().get("places", [])
 
     raw: List[Dict[str, Any]] = []
     for p in places:
@@ -245,6 +247,8 @@ def build_competitive_intelligence_payload(
                 "rating": rating,
                 "reviews_count": review_count,
                 "location": place.get("location", {}) or {},
+                "website_uri": place.get("websiteUri"),
+                "social_links": place.get("social_links", {}) or {},
                 "low_rated_reviews": low_rated,
             }
         )
@@ -304,6 +308,44 @@ def build_competitive_intelligence_payload(
     }
 
 
+def build_advantage_matrix(client_bu: Any, competitors: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Structured advantage matrix comparing client vs. market."""
+    if not competitors:
+        return []
+
+    avg_rating = sum(c.get("rating", 0) or 0 for c in competitors) / len(competitors)
+    avg_reviews = sum(c.get("reviews_count", 0) or 0 for c in competitors) / len(competitors)
+    client_rating = float(getattr(client_bu, "google_business_rating", None) or getattr(client_bu, "google_rating", None) or 0.0)
+    client_reviews = int(getattr(client_bu, "google_business_review_count", None) or getattr(client_bu, "google_review_count", None) or 0)
+
+    social_active_rivals = sum(1 for c in competitors if len(c.get("social_links", {}) or {}) >= 2)
+    client_socials = len([v for v in (getattr(client_bu, "social_profiles", None) or {}).values() if v]) if isinstance(getattr(client_bu, "social_profiles", None), dict) else 0
+
+    return [
+        {
+            "dimension": "Reputation & Rating",
+            "client_value": f"{client_rating:.1f} ★",
+            "market_benchmark": f"{avg_rating:.1f} ★",
+            "status": "leading" if client_rating >= avg_rating else "trailing",
+            "pitch_wedge": "Leverage higher star rating in ad copy" if client_rating >= avg_rating else "Launch automated post-service review campaign",
+        },
+        {
+            "dimension": "Review Volume & Velocity",
+            "client_value": f"{client_reviews} reviews",
+            "market_benchmark": f"{int(avg_reviews)} avg reviews",
+            "status": "leading" if client_reviews >= avg_reviews else "trailing",
+            "pitch_wedge": "Dominate local pack social proof" if client_reviews >= avg_reviews else f"Close {max(int(avg_reviews - client_reviews), 10)}-review gap via SMS/WhatsApp follow-ups",
+        },
+        {
+            "dimension": "Omnichannel Social Presence",
+            "client_value": f"{client_socials}/5 channels",
+            "market_benchmark": f"{social_active_rivals}/{len(competitors)} rivals active",
+            "status": "leading" if client_socials >= 2 else "trailing",
+            "pitch_wedge": "Cross-promote GBP posts to social channels" if client_socials >= 2 else "Claim and link Instagram/Facebook profiles to boost brand entity signals",
+        },
+    ]
+
+
 async def run_competitive_semantic_module(
     bu: Any,
     radius_meters: Optional[int] = None,
@@ -358,6 +400,19 @@ async def run_competitive_semantic_module(
 
     normalized_query = build_google_places_query(bu, search_query)
 
+    # Geocode city anchor if coordinates are missing
+    if lat is None or lng is None:
+        city_for_geo = city or getattr(bu, "city", None)
+        if city_for_geo:
+            try:
+                from app.services.places import geocode_city_anchor
+                coords = await geocode_city_anchor(city_for_geo)
+                if coords:
+                    lat, lng = coords
+                    bu.latitude, bu.longitude = coords
+            except Exception:
+                pass
+
     competitors = await fetch_scoped_competitors(
         lat=lat,
         lng=lng,
@@ -369,6 +424,20 @@ async def run_competitive_semantic_module(
         exclude_place_id=getattr(bu, "google_business_place_id", None),
     )
 
+    # Extract social footprint from each competitor's website
+    try:
+        import asyncio as _asyncio
+        from app.services.social_scraper import extract_competitor_socials
+        social_results = await _asyncio.gather(
+            *[extract_competitor_socials(p.get("websiteUri")) for p in competitors],
+            return_exceptions=True,
+        )
+        for p, res in zip(competitors, social_results):
+            p["social_links"] = res if isinstance(res, dict) else {}
+    except Exception:
+        for p in competitors:
+            p.setdefault("social_links", {})
+
     # Build deterministic competitive intelligence payload (never None/NaN core metrics)
     llm_swot = None  # Phase 2: wire LLM pass here
 
@@ -379,6 +448,9 @@ async def run_competitive_semantic_module(
         limit=limit,
         llm_swot=llm_swot,
     )
+
+    # Attach structured advantage matrix
+    payload["advantage_matrix"] = build_advantage_matrix(bu, payload.get("competitors", []))
 
     # AI synthesis via Beam Contributor (OpenCode gateway) — overrides deterministic fallbacks
     try:
