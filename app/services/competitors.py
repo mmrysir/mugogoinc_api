@@ -244,7 +244,7 @@ def build_competitive_intelligence_payload(
 
     return {
         "last_fetched_at": datetime.now(timezone.utc).isoformat(),
-        "fetch_unavailable": False,
+        "fetch_unavailable": len(competitors) == 0,
         "search_params": {
             "radius_km": (radius_meters or 0) / 1000.0,
             "rivals_count": limit,
