@@ -379,6 +379,21 @@ async def run_competitive_semantic_module(
         llm_swot=llm_swot,
     )
 
+    # AI synthesis via Beam Contributor (OpenCode gateway) — overrides deterministic fallbacks
+    try:
+        from app.services.opencode_client import analyze_reviews_with_beam
+
+        ai_insights = await analyze_reviews_with_beam(payload.get("negative_reviews_pool") or [])
+        if ai_insights:
+            if ai_insights.get("market_vulnerabilities"):
+                payload["market_vulnerabilities"] = ai_insights["market_vulnerabilities"]
+            if ai_insights.get("competitor_advantages"):
+                payload["competitor_advantages"] = ai_insights["competitor_advantages"]
+            if ai_insights.get("suggested_blog_topics"):
+                payload["suggested_blog_topics"] = ai_insights["suggested_blog_topics"]
+    except Exception as e:
+        logger.warning("Beam Contributor synthesis skipped: %s", e)
+
     # Legacy enrichment for audit_runner & older frontend caches
     payload["audited_at"] = payload["last_fetched_at"]
     payload["scope_config"] = {

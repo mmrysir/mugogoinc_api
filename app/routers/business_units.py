@@ -725,6 +725,57 @@ async def refresh_competitive_intelligence(
     }
 
 
+@router.post("/{bu_id}/competitors/rescope-market")
+async def rescope_and_analyze_market(
+    bu_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Re-run Beam Contributor AI synthesis over the cached negative review pool."""
+    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
+    bu = result.scalar_one_or_none()
+    if not bu:
+        raise HTTPException(status_code=404, detail="Business Unit not found.")
+
+    existing_footprint = bu.digital_footprint_metrics
+    if isinstance(existing_footprint, str):
+        try:
+            existing_footprint = __import__("json").loads(existing_footprint)
+        except Exception:
+            existing_footprint = None
+    if not isinstance(existing_footprint, dict):
+        existing_footprint = {}
+    ci_payload = existing_footprint.get("competitive_intelligence")
+    if not isinstance(ci_payload, dict):
+        ci_payload = {}
+
+    negative_reviews = ci_payload.get("negative_reviews_pool", []) or []
+
+    from app.services.opencode_client import analyze_reviews_with_beam
+
+    ai_insights = await analyze_reviews_with_beam(negative_reviews)
+
+    if ai_insights:
+        if ai_insights.get("market_vulnerabilities"):
+            ci_payload["market_vulnerabilities"] = ai_insights["market_vulnerabilities"]
+        if ai_insights.get("competitor_advantages"):
+            ci_payload["competitor_advantages"] = ai_insights["competitor_advantages"]
+        if ai_insights.get("suggested_blog_topics"):
+            ci_payload["suggested_blog_topics"] = ai_insights["suggested_blog_topics"]
+
+    existing_footprint["competitive_intelligence"] = ci_payload
+    bu.digital_footprint_metrics = existing_footprint
+
+    await db.commit()
+    await db.refresh(bu)
+
+    return {
+        "status": "success",
+        "message": "Market re-scoped successfully using Beam Contributor AI synthesis.",
+        "data": ci_payload,
+    }
+
+
 @router.delete("/{bu_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_business_unit(
     bu_id: str,
