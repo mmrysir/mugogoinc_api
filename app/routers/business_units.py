@@ -643,7 +643,7 @@ async def refresh_competitive_intelligence(
             detail="Validation Error: Google Category or Industry is missing. Please update your business unit profile before running competitive intelligence.",
         )
 
-    from app.services.competitors import is_cache_valid, run_competitive_semantic_module
+    from app.services.competitors import PlacesUpstreamError, run_clean_ci_pipeline
 
     # Effective scope — Google Places (New) hard-caps radius at 50km
     if payload.radius is not None:
@@ -666,94 +666,30 @@ async def refresh_competitive_intelligence(
     logger = __import__("logging").getLogger("mugogo.competitors")
     logger.info("[CI Refresh] Unit: %s | Radius: %sm | Top N: %s", bu_id, effective_radius_meters, effective_rivals)
 
-    # Load cached competitive snapshot from digital_footprint_metrics JSONB
-    cached_snapshot: Optional[dict] = None
-    existing_footprint = bu.digital_footprint_metrics
-    if isinstance(existing_footprint, str):
-        try:
-            existing_footprint = __import__("json").loads(existing_footprint)
-        except Exception:
-            existing_footprint = None
-    if isinstance(existing_footprint, dict):
-        candidate = existing_footprint.get("competitive_intelligence")
-        if isinstance(candidate, dict):
-            cached_snapshot = candidate
-    cached_competitors: list = list((cached_snapshot or {}).get("competitor_matrix") or (cached_snapshot or {}).get("competitors") or []) if cached_snapshot else []
+    # City validation
+    if not getattr(bu, "city", None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing City location. Please set a city in the Business Unit profile.",
+        )
 
-    # 1. Serve from 7-day TTL cache when valid and not forced
-    if not payload.force_refresh and is_cache_valid(cached_snapshot, effective_radius_km, effective_rivals):
-        return {
-            "status": "success",
-            "cache_status": "hit",
-            "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
-            "radius_used_km": effective_radius_km,
-            "count": len(cached_competitors),
-            "data": cached_competitors,
-        }
-
-    # 2. Persist updated scope settings
-    bu.search_radius_meters = effective_radius_meters
-    bu.competitor_limit = effective_rivals
-    if payload.lat is not None:
-        bu.latitude = payload.lat
-    if payload.lng is not None:
-        bu.longitude = payload.lng
-
-    # 3. Live Google Places fetch + semantic rollup
     try:
-        updated_metrics = await run_competitive_semantic_module(
-            bu,
+        snapshot = await run_clean_ci_pipeline(
+            db=db,
+            bu=bu,
             radius_meters=effective_radius_meters,
-            limit=effective_rivals,
+            top_n=effective_rivals,
+            force_refresh=payload.force_refresh,
             search_query=payload.search_query,
         )
+    except PlacesUpstreamError as e:
+        raise HTTPException(status_code=502, detail=f"Google Places upstream error: {e}")
     except Exception as e:
-        if cached_snapshot and cached_competitors:
-            return {
-                "status": "partial_success",
-                "cache_status": "stale_fallback",
-                "warning": "Upstream Places API unavailable; serving last cached snapshot.",
-                "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
-                "count": len(cached_competitors),
-                "data": cached_competitors,
-            }
-        raise HTTPException(status_code=502, detail=f"Competitor fetch failed with no cached fallback: {type(e).__name__}: {str(e)[:500]}")
-
-    # 4. Never overwrite cache with a failed upstream fetch
-    if (updated_metrics or {}).get("semantic_intelligence", {}).get("status") == "fetch_unavailable":
-        if cached_snapshot and cached_competitors:
-            return {
-                "status": "partial_success",
-                "cache_status": "stale_fallback",
-                "warning": "Upstream Places API unavailable; serving last cached snapshot.",
-                "last_fetched_at": (cached_snapshot or {}).get("last_fetched_at"),
-                "count": len(cached_competitors),
-                "data": cached_competitors,
-            }
-        raise HTTPException(status_code=502, detail="Competitor fetch failed and no cached fallback exists.")
-
-    # Merge into digital_footprint_metrics
-    existing = bu.digital_footprint_metrics
-    if isinstance(existing, str):
-        try:
-            existing = __import__("json").loads(existing)
-        except Exception:
-            existing = {}
-    if not isinstance(existing, dict):
-        existing = {}
-    existing["competitive_intelligence"] = updated_metrics
-    bu.digital_footprint_metrics = existing
-
-    await db.commit()
-    await db.refresh(bu)
+        raise HTTPException(status_code=500, detail=f"CI pipeline failed: {type(e).__name__}: {str(e)[:500]}")
 
     return {
         "status": "success",
-        "cache_status": "refreshed",
-        "last_fetched_at": updated_metrics.get("last_fetched_at"),
-        "radius_used_km": effective_radius_km,
-        "count": len((updated_metrics or {}).get("competitors") or []),
-        "data": updated_metrics,
+        "data": snapshot,
     }
 
 
@@ -763,7 +699,7 @@ async def rescope_and_analyze_market(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """Re-run Beam Contributor AI synthesis over the cached negative review pool."""
+    """Re-run OpenRouter AI synthesis over the cached negative review pool."""
     result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
     bu = result.scalar_one_or_none()
     if not bu:
@@ -783,9 +719,14 @@ async def rescope_and_analyze_market(
 
     negative_reviews = ci_payload.get("negative_reviews_pool", []) or []
 
-    from app.services.opencode_client import analyze_reviews_with_beam
+    from app.services.openrouter_client import synthesize_ci_insights
 
-    ai_insights = await analyze_reviews_with_beam(negative_reviews)
+    ci_payload = ci_payload if isinstance(ci_payload, dict) else {}
+    ai_insights = await synthesize_ci_insights(
+        business_context={"name": getattr(bu, "name", None), "industry": getattr(bu, "industry", None), "city": getattr(bu, "city", None), "google_category": getattr(bu, "google_category", None)},
+        competitors=ci_payload.get("competitors", []),
+        negative_reviews=negative_reviews,
+    )
 
     if ai_insights:
         if ai_insights.get("market_vulnerabilities"):
@@ -803,7 +744,7 @@ async def rescope_and_analyze_market(
 
     return {
         "status": "success",
-        "message": "Market re-scoped successfully using Beam Contributor AI synthesis.",
+        "message": "Market re-scoped successfully using OpenRouter AI synthesis.",
         "data": ci_payload,
     }
 

@@ -346,7 +346,7 @@ def build_advantage_matrix(client_bu: Any, competitors: List[Dict[str, Any]]) ->
     ]
 
 
-async def run_competitive_semantic_module(
+async def _ci_core(
     bu: Any,
     radius_meters: Optional[int] = None,
     limit: Optional[int] = None,
@@ -452,11 +452,20 @@ async def run_competitive_semantic_module(
     # Attach structured advantage matrix
     payload["advantage_matrix"] = build_advantage_matrix(bu, payload.get("competitors", []))
 
-    # AI synthesis via Beam Contributor (OpenCode gateway) — overrides deterministic fallbacks
+    # AI synthesis via OpenRouter — overrides deterministic fallbacks
     try:
-        from app.services.opencode_client import analyze_reviews_with_beam
+        from app.services.openrouter_client import synthesize_ci_insights
 
-        ai_insights = await analyze_reviews_with_beam(payload.get("negative_reviews_pool") or [])
+        ai_insights = await synthesize_ci_insights(
+            business_context={
+                "name": getattr(bu, "name", None),
+                "industry": getattr(bu, "industry", None),
+                "city": getattr(bu, "city", None),
+                "google_category": getattr(bu, "google_category", None),
+            },
+            competitors=payload.get("competitors", []),
+            negative_reviews=payload.get("negative_reviews_pool", []),
+        )
         if ai_insights:
             if ai_insights.get("market_vulnerabilities"):
                 payload["market_vulnerabilities"] = ai_insights["market_vulnerabilities"]
@@ -465,7 +474,7 @@ async def run_competitive_semantic_module(
             if ai_insights.get("suggested_blog_topics"):
                 payload["suggested_blog_topics"] = ai_insights["suggested_blog_topics"]
     except Exception as e:
-        logger.warning("Beam Contributor synthesis skipped: %s", e)
+        logger.warning("OpenRouter synthesis skipped: %s", e)
 
     # Legacy enrichment for audit_runner & older frontend caches
     payload["audited_at"] = payload["last_fetched_at"]
@@ -535,4 +544,45 @@ async def run_competitive_semantic_module(
     existing["competitive_intelligence"] = snapshot
     bu.digital_footprint_metrics = existing
 
+    return snapshot
+
+async def run_competitive_semantic_module(
+    bu: Any,
+    radius_meters: Optional[int] = None,
+    limit: Optional[int] = None,
+    search_query: Optional[str] = None,
+) -> dict:
+    """Non-committing core entry point (used by audit_runner)."""
+    return await _ci_core(bu, radius_meters=radius_meters, limit=limit, search_query=search_query)
+
+
+async def run_clean_ci_pipeline(
+    db: Any,
+    bu: Any,
+    radius_meters: int,
+    top_n: int,
+    force_refresh: bool = True,
+    search_query: Optional[str] = None,
+) -> dict:
+    """Full CI pipeline used by the refresh endpoint: runs core, commits, returns snapshot."""
+    # Apply scope settings to the BU
+    bu.search_radius_meters = min(max(int(radius_meters), 1000), 50000)
+    bu.competitor_limit = min(max(int(top_n), 1), 100)
+
+    snapshot = await _ci_core(bu, radius_meters=bu.search_radius_meters, limit=bu.competitor_limit, search_query=search_query)
+
+    # Persist
+    existing = bu.digital_footprint_metrics
+    if isinstance(existing, str):
+        try:
+            existing = __import__("json").loads(existing)
+        except Exception:
+            existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    existing["competitive_intelligence"] = snapshot
+    bu.digital_footprint_metrics = existing
+
+    await db.commit()
+    await db.refresh(bu)
     return snapshot
