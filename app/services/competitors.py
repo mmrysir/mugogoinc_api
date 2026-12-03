@@ -260,12 +260,18 @@ def build_competitive_intelligence_payload(
     advantages = (llm_swot or {}).get("competitor_advantages") or []
     vulnerabilities = (llm_swot or {}).get("market_vulnerabilities") or []
 
-    if not advantages and competitors:
-        top_rival = max(competitors, key=lambda x: (x["rating"], x["reviews_count"]))
-        advantages = [
-            f"{top_rival['name']} leads local volume with {top_rival['reviews_count']} reviews ({top_rival['rating']}★).",
-            f"Average competitor rating across {len(competitors)} local rivals sits at {market_avg_rating}★.",
-        ]
+    if not advantages:
+        if competitors:
+            top_rival = max(competitors, key=lambda x: (x["rating"], x["reviews_count"]))
+            advantages = [
+                f"{top_rival['name']} leads local volume with {top_rival['reviews_count']} reviews ({top_rival['rating']}★).",
+                f"Average competitor rating across {len(competitors)} local rivals sits at {market_avg_rating}★.",
+            ]
+        else:
+            advantages = [
+                "No direct rivals detected in scope — prime opportunity to dominate local search unchallenged.",
+                "Establish category authority before competitors enter this radius.",
+            ]
 
     if not vulnerabilities:
         if negative_reviews_pool:
