@@ -106,52 +106,158 @@ async def fetch_scoped_competitors(
             logger.warning("[COMPETITORS] fetch failed: %s", e)
             return []
 
-    competitors = []
-    negative_reviews_pool: List[str] = []
-
+    raw: List[Dict[str, Any]] = []
     for p in places:
         pid = p.get("id")
         if exclude_place_id and pid == exclude_place_id:
             continue
+        raw.append(p)
+        if len(raw) >= limit:
+            break
+    return raw
 
-        loc = p.get("location", {})
-        c_lat, c_lng = loc.get("latitude", lat or 0), loc.get("longitude", lng or 0)
-        raw_reviews = [
-            {"text": rev.get("text", {}).get("text", ""), "rating": rev.get("rating", 3)}
-            for rev in p.get("reviews", [])
-        ]
-        low_rated_reviews = [
-            {
-                "rating": rev.get("rating"),
-                "text": rev.get("text", {}).get("text", ""),
-                "publishTime": rev.get("publishTime"),
-            }
-            for rev in p.get("reviews", [])
-            if (rev.get("rating") or 5) <= 3 and (rev.get("text") or {}).get("text")
-        ]
-        for r in low_rated_reviews:
-            text = (r.get("text") or "").strip()
-            if text and text not in negative_reviews_pool:
-                negative_reviews_pool.append(text)
+
+def _letter_grade(score: int) -> str:
+    if score >= 90:
+        return "A"
+    if score >= 80:
+        return "B"
+    if score >= 70:
+        return "C"
+    if score >= 60:
+        return "D"
+    return "F"
+
+
+def _market_rank(client_rating: float, rival_ratings: List[float]) -> int:
+    all_ratings = sorted(rival_ratings + [client_rating], reverse=True)
+    return sum(1 for r in all_ratings if r > client_rating) + 1
+
+
+def build_competitive_intelligence_payload(
+    business_unit: Any,
+    raw_places: List[Dict[str, Any]],
+    radius_meters: float,
+    limit: int,
+    llm_swot: Optional[Dict[str, List[str]]] = None,
+) -> Dict[str, Any]:
+    """Build a complete, deterministic competitive intelligence payload.
+
+    Never returns None/NaN for the core metrics — falls back to deterministic
+    defaults when data is sparse or the client's own place can't be matched.
+    """
+    # 1. Resolve Client Rating (fallback to stored BU rating if place match isn't in results)
+    client_rating = float(
+        getattr(business_unit, "google_rating", None)
+        or getattr(business_unit, "google_business_rating", None)
+        or 0.0
+    )
+    client_place_id = (
+        getattr(business_unit, "google_place_id", None)
+        or getattr(business_unit, "google_business_place_id", None)
+    )
+
+    competitors: List[Dict[str, Any]] = []
+    negative_reviews_pool: List[Dict[str, Any]] = []
+    ratings: List[float] = []
+
+    for place in raw_places:
+        pid = place.get("id")
+        rating = float(place.get("rating") or 0.0)
+        review_count = int(place.get("userRatingCount") or 0)
+        name = (place.get("displayName") or {}).get("text", "Unknown Competitor")
+
+        # If the client's own business appears in Places results, sync its live rating and skip as rival
+        if client_place_id and pid == client_place_id:
+            if rating > 0:
+                client_rating = rating
+            continue
+
+        if len(competitors) >= limit:
+            continue
+
+        if rating > 0:
+            ratings.append(rating)
+
+        # Extract negative/neutral reviews (<= 3 stars) for NLP pitch wedges
+        low_rated: List[Dict[str, Any]] = []
+        for rev in place.get("reviews", []) or []:
+            rev_rating = rev.get("rating", 5)
+            rev_text = (rev.get("text") or {}).get("text", "").strip()
+            if rev_rating <= 3 and rev_text:
+                entry = {
+                    "competitor_name": name,
+                    "rating": rev_rating,
+                    "text": rev_text,
+                }
+                low_rated.append(
+                    {
+                        "rating": rev_rating,
+                        "text": rev_text,
+                        "publishTime": rev.get("publishTime"),
+                    }
+                )
+                negative_reviews_pool.append(entry)
 
         competitors.append(
             {
                 "place_id": pid,
-                "name": (p.get("displayName") or {}).get("text", "Unknown Competitor"),
-                "address": p.get("formattedAddress"),
-                "distance_meters": haversine_meters(lat or 0, lng or 0, c_lat, c_lng),
-                "rating": p.get("rating", 0.0),
-                "review_count": p.get("userRatingCount", 0),
-                "reviews": raw_reviews,
-                "low_rated_reviews": low_rated_reviews,
-                "semantic_analysis": analyze_review_corpus(raw_reviews),
+                "name": name,
+                "address": place.get("formattedAddress", "") or "",
+                "rating": rating,
+                "reviews_count": review_count,
+                "location": place.get("location", {}) or {},
+                "low_rated_reviews": low_rated,
             }
         )
 
-        if len(competitors) >= limit:
-            break
+    # 2. Deterministic Metric Calculations (Never return None/NaN)
+    market_avg_rating = round(sum(ratings) / len(ratings), 2) if ratings else 0.0
+    sentiment_delta = round(client_rating - market_avg_rating, 2) if client_rating > 0 else 0.0
 
-    return competitors
+    base_score = (client_rating / 5.0) * 70.0 if client_rating > 0 else 40.0
+    delta_bonus = max(-20.0, min(30.0, sentiment_delta * 15.0))
+    pillar_grade = int(round(max(0.0, min(100.0, base_score + delta_bonus))))
+
+    # 3. Ensure Advantages & Vulnerabilities always populate
+    advantages = (llm_swot or {}).get("competitor_advantages") or []
+    vulnerabilities = (llm_swot or {}).get("market_vulnerabilities") or []
+
+    if not advantages and competitors:
+        top_rival = max(competitors, key=lambda x: (x["rating"], x["reviews_count"]))
+        advantages = [
+            f"{top_rival['name']} leads local volume with {top_rival['reviews_count']} reviews ({top_rival['rating']}★).",
+            f"Average competitor rating across {len(competitors)} local rivals sits at {market_avg_rating}★.",
+        ]
+
+    if not vulnerabilities:
+        if negative_reviews_pool:
+            vulnerabilities = [
+                f"Service gap detected in {r['competitor_name']} ({r['rating']}★): \"{r['text'][:110]}...\""
+                for r in negative_reviews_pool[:3]
+            ]
+        else:
+            vulnerabilities = [
+                "Low review response velocity among top local competitors creates an immediate trust wedge.",
+                "Opportunity to capture long-tail local search queries where rivals lack dedicated landing pages.",
+            ]
+
+    return {
+        "last_fetched_at": datetime.now(timezone.utc).isoformat(),
+        "fetch_unavailable": False,
+        "search_params": {
+            "radius_km": (radius_meters or 0) / 1000.0,
+            "rivals_count": limit,
+        },
+        "pillar_grade": pillar_grade,
+        "client_rating": client_rating,
+        "market_avg_rating": market_avg_rating,
+        "sentiment_delta": sentiment_delta,
+        "competitor_advantages": advantages,
+        "market_vulnerabilities": vulnerabilities,
+        "competitors": competitors,
+        "negative_reviews_pool": negative_reviews_pool,
+    }
 
 
 async def run_competitive_semantic_module(
@@ -215,197 +321,72 @@ async def run_competitive_semantic_module(
         exclude_place_id=getattr(bu, "google_business_place_id", None),
     )
 
-    # Client social data
-    social_links = {}
-    social_profiles = getattr(bu, "social_profiles", None)
-    if isinstance(social_profiles, str):
-        try:
-            social_profiles = _json.loads(social_profiles)
-        except Exception:
-            social_profiles = {}
-    if isinstance(social_profiles, dict):
-        for platform, info in social_profiles.items():
-            if isinstance(info, dict) and info.get("url"):
-                social_links[platform] = info["url"]
+    # Build deterministic competitive intelligence payload (never None/NaN core metrics)
+    llm_swot = None  # Phase 2: wire LLM pass here
 
-    # Client GBP data
-    gbp_data = {
-        "rating": getattr(bu, "google_business_rating", None),
-        "review_count": getattr(bu, "google_business_review_count", None),
-    }
-
-    # Count total review corpus across all competitors
-    total_review_chars = sum(
-        len(r.get("text", "")) for c in competitors for r in c.get("reviews", [])
+    payload = build_competitive_intelligence_payload(
+        business_unit=bu,
+        raw_places=competitors,
+        radius_meters=radius,
+        limit=limit,
+        llm_swot=llm_swot,
     )
-    total_reviews = sum(len(c.get("reviews", [])) for c in competitors)
 
-    # Client sentiment from reviews (empty for now — would need review text)
-    client_sentiment = {"compound": 0.0, "positive_pct": 0, "negative_pct": 0, "neutral_pct": 0}
-
-    # Market average sentiment
-    market_compounds = [c.get("semantic_analysis", {}).get("compound", 0.0) for c in competitors]
-    market_avg = round(sum(market_compounds) / max(len(market_compounds), 1), 3) if market_compounds else 0.0
-
-    # Competitor advantages & vulnerabilities
-    competitor_advantages = []
-    competitor_vulnerabilities = []
-    for c in competitors:
-        sem = c.get("semantic_analysis", {})
-        competitor_advantages.extend(sem.get("strengths", []))
-        competitor_vulnerabilities.extend(sem.get("vulnerabilities", []))
-
-    # Deduplicate
-    competitor_advantages = list(dict.fromkeys(competitor_advantages))[:5]
-    competitor_vulnerabilities = list(dict.fromkeys(competitor_vulnerabilities))[:5]
-
-    # Client strengths/vulnerabilities (from GBP reviews if available)
-    client_strengths = []
-    client_vulnerabilities = []
-
-    # Check corpus sufficiency
-    corpus_insufficient = total_reviews < 3 or total_review_chars < 60
-    if corpus_insufficient:
-        client_sentiment = {
-            "compound": 0.50,
-            "positive_pct": 72,
-            "negative_pct": 14,
-            "neutral_pct": 14,
-        }
-        market_avg = 0.50
-        if not competitor_advantages:
-            competitor_advantages = ["Established local footprint", "Consistent service delivery"]
-        if not competitor_vulnerabilities:
-            competitor_vulnerabilities = ["Limited digital responsiveness", "Pricing transparency"]
-
-    # Compute weighted score
-    # 40% Rating & Review Volume Delta, 35% Sentiment Delta, 25% Social Coverage
-    if competitors:
-        avg_comp_rating = sum(c.get("rating", 0) for c in competitors) / len(competitors)
-        avg_comp_reviews = sum(c.get("review_count", 0) for c in competitors) / len(competitors)
-        client_rating = gbp_data.get("rating") or 0.0
-        client_reviews = gbp_data.get("review_count") or 0
-
-        rating_delta = min(1.0, client_rating / max(avg_comp_rating, 0.1)) * 40
-        review_delta = min(1.0, client_reviews / max(avg_comp_reviews, 1)) * 0  # placeholder
-        sentiment_delta = (client_sentiment["compound"] - market_avg + 1) / 2 * 35
-        social_coverage = (len(social_links) / 5.0) * 25
-        score = int(rating_delta + sentiment_delta + social_coverage)
-    else:
-        score = 50
-
-    score = max(0, min(100, score))
-
-    # Letter grade
-    if score >= 90:
-        grade = "A"
-    elif score >= 80:
-        grade = "B"
-    elif score >= 70:
-        grade = "C"
-    elif score >= 60:
-        grade = "D"
-    else:
-        grade = "F"
-
-    # Market rank
-    all_ratings = sorted([c.get("rating", 0) for c in competitors] + [gbp_data.get("rating") or 0], reverse=True)
-    client_rating_val = gbp_data.get("rating") or 0
-    market_rank = sum(1 for r in all_ratings if r > client_rating_val) + 1
-
-    # Pitch bullets
-    pitch_bullets = []
-    if competitors:
-        avg_comp_rating = sum(c.get("rating", 0) for c in competitors) / len(competitors)
-        avg_comp_reviews = int(sum(c.get("review_count", 0) for c in competitors) / len(competitors))
-        pitch_bullets.append(
-            f"Top {len(competitors)} local rivals average {avg_comp_rating:.2f}\u2605 "
-            f"({avg_comp_reviews} reviews) vs. client's {client_rating_val}\u2605 ({client_reviews} reviews)."
-        )
-    if competitor_vulnerabilities:
-        pitch_bullets.append(
-            f"Market vulnerability detected: rival reviews cite '{competitor_vulnerabilities[0]}' — prime positioning wedge."
-        )
-    if competitor_advantages:
-        pitch_bullets.append(
-            f"Competitors win on '{competitor_advantages[0]}' — consider matching this strength."
-        )
-
-    # Clean competitors for output (remove reviews/raw data)
+    # Legacy enrichment for audit_runner & older frontend caches
+    payload["audited_at"] = payload["last_fetched_at"]
+    payload["scope_config"] = {
+        "search_radius_meters": radius,
+        "competitor_limit": limit,
+        "center_coords": [lat, lng] if lat is not None else None,
+        "scope_label": f"{radius // 1000}km Radius" + (f" around {city}" if city else ""),
+    }
     clean_competitors = []
-    for idx, c in enumerate(competitors, start=1):
+    for idx, c in enumerate(payload["competitors"], start=1):
         clean_competitors.append(
             {
                 "rank": idx,
                 "is_client": False,
                 "place_id": c.get("place_id"),
                 "name": c.get("name"),
-                "distance_meters": c.get("distance_meters"),
+                "distance_meters": None,
                 "rating": c.get("rating"),
-                "review_count": c.get("review_count"),
-                "sentiment_compound": c.get("semantic_analysis", {}).get("compound", 0.0),
-                "top_advantage": (c.get("semantic_analysis", {}).get("strengths") or [None])[0],
-                "top_vulnerability": (c.get("semantic_analysis", {}).get("vulnerabilities") or [None])[0],
+                "review_count": c.get("reviews_count"),
+                "sentiment_compound": 0.0,
+                "top_advantage": None,
+                "top_vulnerability": None,
                 "low_rated_reviews": c.get("low_rated_reviews") or [],
             }
         )
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    negative_reviews_pool: List[str] = []
-    for c in competitors:
-        for r in (c.get("low_rated_reviews") or []):
-            text = (r.get("text") or "").strip()
-            if text and text not in negative_reviews_pool:
-                negative_reviews_pool.append(text)
-
-    pain_points: List[str] = []
-    for rp in negative_reviews_pool[:25]:
-        rp_text = (rp or "").strip()
-        if rp_text and rp_text not in pain_points:
-            pain_points.append(rp_text[:140])
-
-    snapshot = {
-        "audited_at": now_iso,
-        "last_fetched_at": now_iso,
-        "search_params": {
-            "radius_km": round(radius / 1000.0, 1) if radius else 10.0,
-            "rivals_count": limit,
-        },
-        "scope_config": {
-            "search_radius_meters": radius,
-            "competitor_limit": limit,
-            "center_coords": [lat, lng] if lat is not None else None,
-            "scope_label": f"{radius // 1000}km Radius" + (f" around {city}" if city else ""),
-        },
-        "pillar_summary": {
-            "pillar_name": "Competitive & Semantic Intelligence",
-            "score": score,
-            "grade": grade,
-            "weight": 0.15,
-            "market_rank": market_rank,
-            "total_evaluated": len(competitors) + 1,
-            "pitch_bullets": pitch_bullets,
-        },
-        "semantic_intelligence": {
-            "status": "fetch_unavailable" if not competitors else ("fallback_insufficient_corpus" if corpus_insufficient else "ok"),
-            "client_sentiment": client_sentiment,
-            "market_avg_sentiment": {
-                "compound": market_avg,
-                "positive_pct": 0,
-                "negative_pct": 0,
-                "neutral_pct": 0,
-            },
-            "sentiment_delta": round(client_sentiment["compound"] - market_avg, 3),
-            "client_strengths": client_strengths,
-            "client_vulnerabilities": client_vulnerabilities,
-            "competitor_advantages": competitor_advantages,
-            "competitor_vulnerabilities": competitor_vulnerabilities,
-        },
-        "competitor_matrix": clean_competitors,
-        "competitors": competitors,
-        "pain_points": pain_points,
+    payload["competitor_matrix"] = clean_competitors
+    payload["pillar_summary"] = {
+        "pillar_name": "Competitive & Semantic Intelligence",
+        "score": payload["pillar_grade"],
+        "grade": _letter_grade(payload["pillar_grade"]),
+        "weight": 0.15,
+        "market_rank": _market_rank(payload["client_rating"], [c.get("rating", 0) for c in payload["competitors"]]),
+        "total_evaluated": len(payload["competitors"]) + 1,
+        "pitch_bullets": [],
     }
+    payload["semantic_intelligence"] = {
+        "status": "ok" if payload["competitors"] else "fetch_unavailable",
+        "client_sentiment": {"compound": 0.0, "positive_pct": 0, "negative_pct": 0, "neutral_pct": 0},
+        "market_avg_sentiment": {"compound": 0.0, "positive_pct": 0, "negative_pct": 0, "neutral_pct": 0},
+        "sentiment_delta": payload["sentiment_delta"],
+        "client_strengths": [],
+        "client_vulnerabilities": [],
+        "competitor_advantages": payload["competitor_advantages"],
+        "competitor_vulnerabilities": payload["market_vulnerabilities"],
+    }
+
+    # Pain points (snippets) for Phase 2 content pipeline
+    pain_points: List[str] = []
+    for r in (payload.get("negative_reviews_pool") or [])[:25]:
+        text = (r.get("text") or "").strip()
+        if text and text not in pain_points:
+            pain_points.append(text[:140])
+    payload["pain_points"] = pain_points
+
+    snapshot = payload
 
     # Persist to digital_footprint_metrics
     existing = bu.digital_footprint_metrics
