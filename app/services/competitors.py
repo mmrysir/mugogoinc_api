@@ -134,7 +134,8 @@ def build_google_places_query(business_unit: Any, payload_query: Optional[str] =
 
     # 3. Normalize category/industry/name into a Google-friendly search phrase
     raw_cat = (
-        getattr(business_unit, "industry", None)
+        getattr(business_unit, "google_category", None)
+        or getattr(business_unit, "industry", None)
         or getattr(business_unit, "category", None)
         or getattr(business_unit, "name", "local business")
     )

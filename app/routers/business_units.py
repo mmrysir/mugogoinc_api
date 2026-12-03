@@ -147,7 +147,7 @@ async def update_business_unit(
     )
 
     for field, value in updates.items():
-        setattr(bu, field, value)
+        setattr(bu, "extra_metadata" if field == "metadata" else field, value)
 
     if gbp_changed:
         bu.google_business_rating = None
@@ -197,7 +197,7 @@ async def update_business_unit_profile(
     )
 
     for field, value in updates.items():
-        setattr(bu, field, value)
+        setattr(bu, "extra_metadata" if field == "metadata" else field, value)
 
     if gbp_changed:
         bu.google_business_rating = None

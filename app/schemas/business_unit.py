@@ -43,6 +43,8 @@ class BusinessUnitUpdate(BaseModel):
     website_url: Optional[str] = Field(None, max_length=512)
     city: Optional[str] = Field(None, max_length=255)
     industry: Optional[str] = Field(None, max_length=255)
+    google_category: Optional[str] = Field(None, max_length=255)
+    metadata: Optional[Dict[str, Any]] = None
     phone: Optional[str] = Field(None, max_length=50)
     # GSC OAuth fields (write-only; tokens are never returned in responses)
     gsc_site_url: Optional[str] = Field(None, max_length=512)
@@ -64,6 +66,8 @@ class BusinessUnitResponse(BaseModel):
     website_url: Optional[str] = None
     city: Optional[str] = None
     industry: Optional[str] = None
+    google_category: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
     phone: Optional[str] = None
     social_media_links: Optional[str] = None
     social_profiles: Optional[Dict[str, Any]] = None
@@ -117,6 +121,8 @@ class BusinessUnitResponse(BaseModel):
                 "website_url": getattr(data, "website_url", None),
                 "city": getattr(data, "city", None),
                 "industry": getattr(data, "industry", None),
+                "google_category": getattr(data, "google_category", None),
+                "metadata": getattr(data, "extra_metadata", None),
                 "phone": getattr(data, "phone", None),
                 "social_media_links": getattr(data, "social_media_links", None),
                 "social_profiles": getattr(data, "social_profiles", None),
