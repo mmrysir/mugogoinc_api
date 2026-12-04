@@ -22,6 +22,37 @@ DISCOVERY_MASK = (
     "places.primaryType,places.rating,places.userRatingCount,places.websiteUri"
 )
 
+# Map human-readable / legacy categories to official Google Place Types
+PLACE_TYPE_MAPPING = {
+    "day spa": "spa",
+    "wellness spa": "spa",
+    "spa": "spa",
+    "wellness center": "spa",
+    "massage therapist": "spa",
+    "tour operator": "travel_agency",
+    "tour agency": "travel_agency",
+    "travel agency": "travel_agency",
+    "safari company": "travel_agency",
+    "safari lodge": "lodging",
+    "restaurant": "restaurant",
+    "cafe": "cafe",
+    "hotel": "lodging",
+    "resort": "resort",
+    "digital marketing agency": "marketing_consultant",
+    "software company": "software_company",
+    "real estate agency": "real_estate_agency",
+    "accounting firm": "accounting",
+    "law firm": "lawyer",
+    "dental clinic": "dentist",
+}
+
+
+def normalize_place_type(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    key = raw.strip().lower()
+    return PLACE_TYPE_MAPPING.get(key, key)
+
 class PlacesUpstreamError(Exception):
     """Raised when the Google Places upstream call fails (non-200 or network error)."""
     pass
@@ -151,10 +182,11 @@ async def discover_competitors(
     }
 
     async with httpx.AsyncClient(timeout=30.0) as client:
-        if ci_keyword and ci_keyword.strip():
+        text_query = (ci_keyword or "").strip() or (primary_type or "").strip()
+        if text_query and (ci_keyword or not primary_type):
             # Text Search (biases by location)
             body = {
-                "textQuery": ci_keyword.strip(),
+                "textQuery": text_query,
                 "maxResultCount": 20,
                 "locationBias": {
                     "circle": {"center": {"latitude": lat, "longitude": lng}, "radius": radius_m}
@@ -163,7 +195,7 @@ async def discover_competitors(
             url = PLACES_TEXT_SEARCH_URL
         else:
             body = {
-                "includedTypes": [primary_type] if primary_type else [],
+                "includedTypes": [normalize_place_type(primary_type)] if primary_type else [],
                 "maxResultCount": 20,
                 "rankPreference": "DISTANCE",
                 "locationRestriction": {
@@ -508,7 +540,7 @@ async def _ci_core(
             except Exception:
                 pass
 
-    primary_type = getattr(bu, "primary_type", None) or getattr(bu, "google_category", None) or getattr(bu, "industry", None)
+    primary_type = normalize_place_type(getattr(bu, "primary_type", None) or getattr(bu, "google_category", None) or getattr(bu, "industry", None))
     ci_keyword = getattr(bu, "ci_keyword", None) or (search_query if search_query else None)
 
     raw_places = await discover_competitors(
