@@ -8,7 +8,6 @@ Create Date: 2026-12-04
 from alembic import op
 from app.core.schema_sync import add_column_if_missing
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID, JSONB
 
 revision = "020_ci_rebuild"
 down_revision = "019_add_google_category_metadata"
@@ -23,29 +22,30 @@ def upgrade() -> None:
 
     op.create_table(
         "ci_runs",
-        sa.Column("id", PG_UUID(as_uuid=True), primary_key=True),
-        sa.Column("business_unit_id", PG_UUID(as_uuid=True), sa.ForeignKey("business_units.id", ondelete="CASCADE"), nullable=False, index=True),
-        sa.Column("params", sa.JSON(), nullable=False, server_default="{}"),
-        sa.Column("status", sa.String(16), nullable=False, server_default="running"),
-        sa.Column("stages", sa.JSON(), nullable=False, server_default="{}"),
+        sa.Column("id", sa.String(36), primary_key=True),
+        sa.Column("business_unit_id", sa.String(36), sa.ForeignKey("business_units.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("params", sa.JSON(), server_default="{}", nullable=False),
+        sa.Column("status", sa.String(16), server_default="running", nullable=False),
+        sa.Column("stages", sa.JSON(), server_default="{}", nullable=False),
         sa.Column("error_code", sa.String(32), nullable=True),
-        sa.Column("places_calls", sa.Integer(), server_default="0"),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now()),
-        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("places_calls", sa.Integer(), server_default="0", nullable=True),
+        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.text("now()"), nullable=True),
+        sa.Column("finished_at", sa.TIMESTAMP(timezone=True), nullable=True),
     )
 
     op.create_table(
         "ci_competitors",
-        sa.Column("run_id", PG_UUID(as_uuid=True), sa.ForeignKey("ci_runs.id", ondelete="CASCADE"), nullable=False, index=True),
-        sa.Column("place_id", sa.String(255), nullable=True),
-        sa.Column("name", sa.String(255), nullable=True),
-        sa.Column("address", sa.String(512), nullable=True),
+        sa.Column("id", sa.String(36), primary_key=True),
+        sa.Column("run_id", sa.String(36), sa.ForeignKey("ci_runs.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("place_id", sa.String(), nullable=True),
+        sa.Column("name", sa.String(), nullable=True),
+        sa.Column("address", sa.String(), nullable=True),
         sa.Column("lat", sa.Float(), nullable=True),
         sa.Column("lng", sa.Float(), nullable=True),
         sa.Column("distance_m", sa.Integer(), nullable=True),
-        sa.Column("rating", sa.Numeric(3, 2), nullable=True),
+        sa.Column("rating", sa.Numeric(), nullable=True),
         sa.Column("reviews_count", sa.Integer(), nullable=True),
-        sa.Column("website", sa.String(512), nullable=True),
+        sa.Column("website", sa.String(), nullable=True),
     )
 
 
