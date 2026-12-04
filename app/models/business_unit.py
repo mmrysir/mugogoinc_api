@@ -60,6 +60,9 @@ class BusinessUnit(Base):
     # "metadata" is a reserved attribute name in SQLAlchemy Declarative, so store
     # under extra_metadata while keeping the DB column named "metadata".
     extra_metadata: Mapped[Optional[dict]] = mapped_column("metadata", JSON, nullable=True, default=dict)
+    primary_type: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    ci_keyword: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    country_code: Mapped[Optional[str]] = mapped_column(String(2), nullable=True)
     latitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     longitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     google_ads_customer_id: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)

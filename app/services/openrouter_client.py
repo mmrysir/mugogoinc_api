@@ -65,14 +65,26 @@ async def synthesize_ci_insights(
         ],
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
-            if resp.status_code != 200:
-                logger.error(f"OpenRouter API error {resp.status_code}: {resp.text}")
-                return {}
-            content = resp.json()["choices"][0]["message"]["content"]
-            return json.loads(content)
-    except Exception as e:
-        logger.error(f"OpenRouter synthesis failed: {e}")
-        return {}
+    import asyncio as _asyncio
+    from app.schemas.ci import CIAnalysis
+
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                if resp.status_code != 200:
+                    logger.error(f"OpenRouter API error {resp.status_code}: {resp.text}")
+                    return {}
+                content = resp.json()["choices"][0]["message"]["content"]
+                analysis = CIAnalysis.model_validate_json(content)
+                return {
+                    "competitor_advantages": [i.summary for i in analysis.advantages],
+                    "market_vulnerabilities": [i.summary for i in analysis.vulnerabilities],
+                    "suggested_blog_topics": analysis.blog_topics,
+                    "ci_analysis": analysis.model_dump(),
+                }
+        except Exception as e:
+            logger.warning(f"OpenRouter attempt {attempt + 1} failed: {e}")
+            if attempt < 2:
+                await _asyncio.sleep(2 ** attempt)
+    return {}

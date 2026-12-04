@@ -15,6 +15,12 @@ from app.services.semantic_nlp import analyze_review_corpus
 logger = logging.getLogger("mugogo.competitors")
 
 PLACES_TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
+PLACES_NEARBY_URL = "https://places.googleapis.com/v1/places:searchNearby"
+
+DISCOVERY_MASK = (
+    "places.id,places.displayName,places.formattedAddress,places.location,"
+    "places.primaryType,places.rating,places.userRatingCount,places.websiteUri"
+)
 
 class PlacesUpstreamError(Exception):
     """Raised when the Google Places upstream call fails (non-200 or network error)."""
@@ -121,6 +127,76 @@ async def fetch_scoped_competitors(
         if len(raw) >= limit:
             break
     return raw
+
+
+async def discover_competitors(
+    lat: float | None,
+    lng: float | None,
+    radius_meters: int,
+    primary_type: Optional[str],
+    ci_keyword: Optional[str],
+    exclude_place_id: Optional[str],
+    api_key: str,
+) -> List[Dict[str, Any]]:
+    """Discover competitors via Nearby Search (New) or Text Search, with haversine post-filter."""
+    radius_m = float(min(max(radius_meters, 1000), 50000))
+
+    if lat is None or lng is None:
+        raise PlacesUpstreamError("Missing coordinates; cannot anchor search.")
+
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": DISCOVERY_MASK,
+    }
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        if ci_keyword and ci_keyword.strip():
+            # Text Search (biases by location)
+            body = {
+                "textQuery": ci_keyword.strip(),
+                "maxResultCount": 20,
+                "locationBias": {
+                    "circle": {"center": {"latitude": lat, "longitude": lng}, "radius": radius_m}
+                },
+            }
+            url = PLACES_TEXT_SEARCH_URL
+        else:
+            body = {
+                "includedTypes": [primary_type] if primary_type else [],
+                "maxResultCount": 20,
+                "rankPreference": "DISTANCE",
+                "locationRestriction": {
+                    "circle": {"center": {"latitude": lat, "longitude": lng}, "radius": radius_m}
+                },
+            }
+            url = PLACES_NEARBY_URL
+
+        resp = await client.post(url, json=body, headers=headers)
+        if resp.status_code == 429:
+            raise PlacesUpstreamError("quota_exceeded")
+        if resp.status_code >= 400:
+            raise PlacesUpstreamError(f"Google Places API {resp.status_code}: {resp.text}")
+        places = resp.json().get("places", [])
+
+    # Post-filter by haversine distance for Text Search (bias only) and dedupe
+    result: List[Dict[str, Any]] = []
+    seen: set = set()
+    for p in places:
+        pid = p.get("id")
+        if exclude_place_id and pid == exclude_place_id:
+            continue
+        if pid in seen:
+            continue
+        loc = p.get("location", {}) or {}
+        if loc.get("latitude") is not None and loc.get("longitude") is not None:
+            dist = haversine_meters(lat, lng, loc["latitude"], loc["longitude"])
+            if dist > radius_meters:
+                continue
+            p["_distance_m"] = dist
+        seen.add(pid)
+        result.append(p)
+    return result
 
 
 def build_google_places_query(business_unit: Any, payload_query: Optional[str] = None) -> str:
@@ -247,6 +323,7 @@ def build_competitive_intelligence_payload(
                 "rating": rating,
                 "reviews_count": review_count,
                 "location": place.get("location", {}) or {},
+                "distance_m": place.get("_distance_m"),
                 "website_uri": place.get("websiteUri"),
                 "social_links": place.get("social_links", {}) or {},
                 "low_rated_reviews": low_rated,
@@ -413,16 +490,42 @@ async def _ci_core(
             except Exception:
                 pass
 
-    competitors = await fetch_scoped_competitors(
+    from app.core.config import settings as _settings
+    api_key = _settings.google_places_api_key or _settings.google_cloud_api_key or ""
+    if not api_key:
+        raise PlacesUpstreamError("GOOGLE_PLACES_API_KEY is not configured.")
+
+    # Geocode if missing
+    if lat is None or lng is None:
+        city_for_geo = city or getattr(bu, "city", None)
+        if city_for_geo:
+            try:
+                from app.services.places import geocode_city_anchor
+                coords = await geocode_city_anchor(city_for_geo)
+                if coords:
+                    lat, lng = coords
+                    bu.latitude, bu.longitude = coords
+            except Exception:
+                pass
+
+    primary_type = getattr(bu, "primary_type", None) or getattr(bu, "google_category", None) or getattr(bu, "industry", None)
+    ci_keyword = getattr(bu, "ci_keyword", None) or (search_query if search_query else None)
+
+    raw_places = await discover_competitors(
         lat=lat,
         lng=lng,
         radius_meters=radius,
-        limit=limit,
-        included_types=[industry],
-        city=city,
-        query=normalized_query,
+        primary_type=primary_type,
+        ci_keyword=ci_keyword,
         exclude_place_id=getattr(bu, "google_business_place_id", None),
+        api_key=api_key,
     )
+
+    # Attach distance to each place
+    for p in raw_places:
+        p.setdefault("_distance_m", p.get("_distance_m"))
+
+    competitors = raw_places
 
     # Extract social footprint from each competitor's website
     try:
@@ -473,6 +576,8 @@ async def _ci_core(
                 payload["competitor_advantages"] = ai_insights["competitor_advantages"]
             if ai_insights.get("suggested_blog_topics"):
                 payload["suggested_blog_topics"] = ai_insights["suggested_blog_topics"]
+            if ai_insights.get("ci_analysis"):
+                payload["ci_analysis"] = ai_insights["ci_analysis"]
     except Exception as e:
         logger.warning("OpenRouter synthesis skipped: %s", e)
 
@@ -492,7 +597,7 @@ async def _ci_core(
                 "is_client": False,
                 "place_id": c.get("place_id"),
                 "name": c.get("name"),
-                "distance_meters": None,
+                "distance_meters": c.get("distance_m"),
                 "rating": c.get("rating"),
                 "review_count": c.get("reviews_count"),
                 "sentiment_compound": 0.0,

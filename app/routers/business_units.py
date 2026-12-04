@@ -693,6 +693,78 @@ async def refresh_competitive_intelligence(
     }
 
 
+@router.get("/{bu_id}/ci/readiness")
+async def ci_readiness(
+    bu_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
+    bu = result.scalar_one_or_none()
+    if not bu:
+        raise HTTPException(status_code=404, detail="Business Unit not found.")
+    from app.services.ci_readiness import check_readiness
+    missing = check_readiness(bu)
+    return {"ready": len(missing) == 0, "missing": missing}
+
+
+@router.get("/{bu_id}/ci/latest")
+async def ci_latest(
+    bu_id: str,
+    radius_m: int = 10000,
+    top_n: int = 5,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    # Validate
+    if radius_m < 1000 or radius_m > 50000:
+        raise HTTPException(status_code=422, detail="radius_m must be between 1000 and 50000")
+    if top_n not in (3, 5, 10, 15, 20):
+        raise HTTPException(status_code=422, detail="top_n must be one of 3, 5, 10, 15, 20")
+
+    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
+    bu = result.scalar_one_or_none()
+    if not bu:
+        raise HTTPException(status_code=404, detail="Business Unit not found.")
+
+    existing = bu.digital_footprint_metrics
+    if isinstance(existing, str):
+        try:
+            existing = __import__("json").loads(existing)
+        except Exception:
+            existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    ci = existing.get("competitive_intelligence") or {}
+    if not isinstance(ci, dict):
+        ci = {}
+
+    competitors = ci.get("competitors") or ci.get("competitor_matrix") or []
+    fetched_radius_m = int((ci.get("search_params") or {}).get("radius_km", 10) * 1000) if ci.get("search_params") else (getattr(bu, "search_radius_meters", 10000) or 10000)
+
+    # Filter by distance if available
+    filtered = []
+    for c in competitors:
+        dist = c.get("distance_m") or c.get("distance_meters")
+        if dist is None or int(dist) <= radius_m:
+            filtered.append(c)
+    filtered.sort(key=lambda x: (x.get("distance_m") or x.get("distance_meters") or 0))
+    sliced = filtered[:top_n]
+
+    needs_refresh = radius_m > fetched_radius_m
+
+    return {
+        "params": {"radius_m": radius_m, "top_n": top_n},
+        "fetched_radius_m": fetched_radius_m,
+        "fetched_at": ci.get("last_fetched_at") or ci.get("audited_at"),
+        "source": "cached",
+        "needs_refresh": needs_refresh,
+        "stale": False,
+        "data": sliced,
+        "full": ci,
+    }
+
+
 @router.post("/{bu_id}/competitors/rescope-market")
 async def rescope_and_analyze_market(
     bu_id: str,
