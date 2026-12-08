@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from app.core.config import settings
+from app.services.ci_errors import CIError, CIErrorCode
 from app.services.semantic_nlp import analyze_review_corpus
 
 logger = logging.getLogger("mugogo.competitors")
@@ -53,9 +54,13 @@ def normalize_place_type(raw: str | None) -> str | None:
     key = raw.strip().lower()
     return PLACE_TYPE_MAPPING.get(key, key)
 
-class PlacesUpstreamError(Exception):
-    """Raised when the Google Places upstream call fails (non-200 or network error)."""
-    pass
+class PlacesUpstreamError(CIError):
+    """Backwards-compatible alias for Google Places upstream failures.
+
+    New call sites should raise ``CIError`` with a typed ``CIErrorCode`` directly.
+    """
+    def __init__(self, detail: str = ""):
+        super().__init__(CIErrorCode.API_ERROR, detail)
 
 
 CACHE_TTL_DAYS = 7
@@ -109,9 +114,12 @@ async def fetch_scoped_competitors(
     if included_types is None:
         included_types = []
 
-    api_key = (settings.google_cloud_api_key or "").strip()
+    api_key = (settings.google_places_api_key or settings.google_cloud_api_key or "").strip()
     if not api_key:
-        return []
+        raise CIError(
+            CIErrorCode.API_ERROR,
+            "Google Places API key is not configured (set GOOGLE_PLACES_API_KEY or GOOGLE_CLOUD_API_KEY).",
+        )
 
     headers = {
         "Content-Type": "application/json",
@@ -145,9 +153,14 @@ async def fetch_scoped_competitors(
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(PLACES_TEXT_SEARCH_URL, json=payload, headers=headers)
         logger.info(f"PLACES API RAW RESPONSE: {resp.status_code} - {resp.text[:500]}...")
-        if resp.status_code != 200:
-            raise PlacesUpstreamError(f"Google Places API {resp.status_code}: {resp.text}")
+        if resp.status_code == 429:
+            raise CIError(CIErrorCode.QUOTA_EXCEEDED, resp.text[:200])
+        if resp.status_code >= 400:
+            raise CIError(CIErrorCode.API_ERROR, f"{resp.status_code} {resp.text[:200]}")
         places = resp.json().get("places", [])
+
+    if not places:
+        raise CIError(CIErrorCode.ZERO_RESULTS, "No places returned for the given query and radius.")
 
     raw: List[Dict[str, Any]] = []
     for p in places:
@@ -173,7 +186,7 @@ async def discover_competitors(
     radius_m = float(min(max(radius_meters, 1000), 50000))
 
     if lat is None or lng is None:
-        raise PlacesUpstreamError("Missing coordinates; cannot anchor search.")
+        raise CIError(CIErrorCode.NOT_READY, "Missing coordinates; cannot anchor search.")
 
     headers = {
         "Content-Type": "application/json",
@@ -206,10 +219,13 @@ async def discover_competitors(
 
         resp = await client.post(url, json=body, headers=headers)
         if resp.status_code == 429:
-            raise PlacesUpstreamError("quota_exceeded")
+            raise CIError(CIErrorCode.QUOTA_EXCEEDED, resp.text[:200])
         if resp.status_code >= 400:
-            raise PlacesUpstreamError(f"Google Places API {resp.status_code}: {resp.text}")
+            raise CIError(CIErrorCode.API_ERROR, f"{resp.status_code} {resp.text[:200]}")
         places = resp.json().get("places", [])
+
+    if not places:
+        raise CIError(CIErrorCode.ZERO_RESULTS, "No competitors found in the selected radius and category.")
 
     # Post-filter by haversine distance for Text Search (bias only) and dedupe
     result: List[Dict[str, Any]] = []
@@ -260,9 +276,11 @@ def build_google_places_query(business_unit: Any, payload_query: Optional[str] =
     else:
         search_phrase = base_term
 
-    # Append regional anchor if available
-    region = getattr(business_unit, "city", None) or getattr(business_unit, "location_name", None) or "Zanzibar"
-    return f"{search_phrase} in {region}"
+    # Append regional anchor only when explicitly configured (never a hardcoded fallback)
+    region = getattr(business_unit, "city", None) or getattr(business_unit, "location_name", None)
+    if region:
+        return f"{search_phrase} in {region}"
+    return search_phrase
 
 
 def _letter_grade(score: int) -> str:
@@ -525,7 +543,10 @@ async def _ci_core(
     from app.core.config import settings as _settings
     api_key = _settings.google_places_api_key or _settings.google_cloud_api_key or ""
     if not api_key:
-        raise PlacesUpstreamError("GOOGLE_PLACES_API_KEY is not configured.")
+        raise CIError(
+            CIErrorCode.API_ERROR,
+            "Google Places API key is not configured (set GOOGLE_PLACES_API_KEY or GOOGLE_CLOUD_API_KEY).",
+        )
 
     # Geocode if missing
     if lat is None or lng is None:
@@ -587,8 +608,17 @@ async def _ci_core(
     # Attach structured advantage matrix
     payload["advantage_matrix"] = build_advantage_matrix(bu, payload.get("competitors", []))
 
+    # Track per-stage status for the frontend stage chips
+    stages = {
+        "anchor": "ok",
+        "discover": "ok",
+        "enrich": "ok",
+        "analyze": "pending",
+    }
+
     # AI synthesis via OpenRouter — overrides deterministic fallbacks
     try:
+        from app.services.ci_errors import LLMUnavailable
         from app.services.openrouter_client import synthesize_ci_insights
 
         ai_insights = await synthesize_ci_insights(
@@ -610,8 +640,21 @@ async def _ci_core(
                 payload["suggested_blog_topics"] = ai_insights["suggested_blog_topics"]
             if ai_insights.get("ci_analysis"):
                 payload["ci_analysis"] = ai_insights["ci_analysis"]
+            stages["analyze"] = "ok"
+            payload["analysis_source"] = "ai"
+        else:
+            stages["analyze"] = "failed: empty_response"
+            payload["analysis_source"] = "heuristic"
+    except LLMUnavailable as e:
+        stages["analyze"] = f"failed: {e.code.value}"
+        payload["analysis_source"] = "heuristic"
+        logger.warning("OpenRouter synthesis unavailable: %s", e)
     except Exception as e:
-        logger.warning("OpenRouter synthesis skipped: %s", e)
+        stages["analyze"] = f"failed: {type(e).__name__}"
+        payload["analysis_source"] = "heuristic"
+        logger.warning("OpenRouter synthesis failed: %s", e)
+
+    payload["stages"] = stages
 
     # Legacy enrichment for audit_runner & older frontend caches
     payload["audited_at"] = payload["last_fetched_at"]

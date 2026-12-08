@@ -16,6 +16,8 @@ from app.models.organization import Organization
 from pydantic import BaseModel, Field
 from app.models.tenant_channels import AgentOrgAssignment
 from app.models.user import User, UserRole
+from app.services.ci_errors import CIError, CIErrorCode
+from app.services.ci_readiness import check_readiness
 from app.schemas.business_unit import (
     BusinessUnitCreate,
     BusinessUnitListResponse,
@@ -28,6 +30,30 @@ router = APIRouter(
     tags=["Business Units"],
     dependencies=[Depends(get_current_user)],
 )
+
+
+def _ci_error_to_http(e: CIError) -> HTTPException:
+    """Map a typed CI error to an HTTP exception with a structured body."""
+    status_map = {
+        CIErrorCode.NOT_READY: 422,
+        CIErrorCode.QUOTA_EXCEEDED: 429,
+        CIErrorCode.ZERO_RESULTS: 200,
+        CIErrorCode.API_ERROR: 502,
+        CIErrorCode.LLM_UNAVAILABLE: 503,
+    }
+    http_status = status_map.get(e.code, 500)
+    detail = {"error_code": e.code.value, "detail": e.detail}
+    return HTTPException(status_code=http_status, detail=detail)
+
+
+def _require_ci_ready(bu: BusinessUnit) -> None:
+    """Raise a 422 not_ready response if the BU is missing CI anchors."""
+    missing = check_readiness(bu)
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": CIErrorCode.NOT_READY.value, "detail": "Missing anchors: " + ", ".join(missing), "missing": missing},
+        )
 
 
 @router.get("", response_model=BusinessUnitListResponse)
@@ -635,43 +661,28 @@ async def refresh_competitive_intelligence(
     if not bu:
         raise HTTPException(status_code=404, detail="Business Unit not found.")
 
-    # Validate Google Category / Industry presence before running CI
-    category = getattr(bu, "google_category", None) or getattr(bu, "industry", None)
-    if not category:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Validation Error: Google Category or Industry is missing. Please update your business unit profile before running competitive intelligence.",
-        )
+    # Enforce readiness gate (coordinates, primary_type, country_code, city)
+    _require_ci_ready(bu)
 
-    from app.services.competitors import PlacesUpstreamError, run_clean_ci_pipeline
+    from app.services.competitors import run_clean_ci_pipeline
 
     # Effective scope — Google Places (New) hard-caps radius at 50km
     if payload.radius is not None:
         effective_radius_meters = min(int(payload.radius), 50000)
-        effective_radius_km = effective_radius_meters / 1000.0
     elif payload.radius_km is not None:
-        effective_radius_km = min(float(payload.radius_km), 50.0)
-        effective_radius_meters = int(round(effective_radius_km * 1000.0))
+        effective_radius_meters = int(round(min(float(payload.radius_km), 50.0) * 1000.0))
     else:
-        effective_radius_km = 10.0
         effective_radius_meters = 10000
 
     if payload.top_n is not None:
-        effective_rivals = min(max(int(payload.top_n), 1), 100)
+        effective_rivals = min(max(int(payload.top_n), 1), 20)
     elif payload.rivals_count is not None:
-        effective_rivals = min(max(int(payload.rivals_count), 1), 100)
+        effective_rivals = min(max(int(payload.rivals_count), 1), 20)
     else:
         effective_rivals = 5
 
     logger = __import__("logging").getLogger("mugogo.competitors")
     logger.info("[CI Refresh] Unit: %s | Radius: %sm | Top N: %s", bu_id, effective_radius_meters, effective_rivals)
-
-    # City validation
-    if not getattr(bu, "city", None):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Missing City location. Please set a city in the Business Unit profile.",
-        )
 
     try:
         snapshot = await run_clean_ci_pipeline(
@@ -682,8 +693,8 @@ async def refresh_competitive_intelligence(
             force_refresh=payload.force_refresh,
             search_query=payload.search_query,
         )
-    except PlacesUpstreamError as e:
-        raise HTTPException(status_code=502, detail=f"Google Places upstream error: {e}")
+    except CIError as e:
+        raise _ci_error_to_http(e)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"CI pipeline failed: {type(e).__name__}: {str(e)[:500]}")
 
@@ -726,6 +737,9 @@ async def ci_latest(
     bu = result.scalar_one_or_none()
     if not bu:
         raise HTTPException(status_code=404, detail="Business Unit not found.")
+
+    # Enforce readiness gate
+    _require_ci_ready(bu)
 
     existing = bu.digital_footprint_metrics
     if isinstance(existing, str):

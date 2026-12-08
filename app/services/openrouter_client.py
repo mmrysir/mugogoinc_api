@@ -19,9 +19,10 @@ async def synthesize_ci_insights(
     negative_reviews: List[dict],
 ) -> Dict[str, Any]:
     """Send business context, competitors, and negative reviews to OpenRouter; return structured insights."""
+    from app.services.ci_errors import LLMUnavailable
+
     if not settings.openrouter_api_key:
-        logger.warning("OPENROUTER_API_KEY is missing in settings. Using deterministic analysis.")
-        return {}
+        raise LLMUnavailable("OPENROUTER_API_KEY is not configured")
 
     base_url = (settings.openrouter_base_url or "https://openrouter.ai/api/v1").rstrip("/")
 
@@ -68,23 +69,29 @@ async def synthesize_ci_insights(
     import asyncio as _asyncio
     from app.schemas.ci import CIAnalysis
 
+    last_error = "unknown"
     for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=45.0) as client:
                 resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
                 if resp.status_code != 200:
+                    last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
                     logger.error(f"OpenRouter API error {resp.status_code}: {resp.text}")
-                    return {}
-                content = resp.json()["choices"][0]["message"]["content"]
-                analysis = CIAnalysis.model_validate_json(content)
-                return {
-                    "competitor_advantages": [i.summary for i in analysis.advantages],
-                    "market_vulnerabilities": [i.summary for i in analysis.vulnerabilities],
-                    "suggested_blog_topics": analysis.blog_topics,
-                    "ci_analysis": analysis.model_dump(),
-                }
+                else:
+                    content = resp.json()["choices"][0]["message"]["content"]
+                    analysis = CIAnalysis.model_validate_json(content)
+                    return {
+                        "competitor_advantages": [i.summary for i in analysis.advantages],
+                        "market_vulnerabilities": [i.summary for i in analysis.vulnerabilities],
+                        "suggested_blog_topics": analysis.blog_topics,
+                        "ci_analysis": analysis.model_dump(),
+                    }
+        except LLMUnavailable:
+            raise
         except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
             logger.warning(f"OpenRouter attempt {attempt + 1} failed: {e}")
-            if attempt < 2:
-                await _asyncio.sleep(2 ** attempt)
-    return {}
+        if attempt < 2:
+            await _asyncio.sleep(2 ** attempt)
+
+    raise LLMUnavailable(f"OpenRouter synthesis failed after 3 attempts: {last_error}")

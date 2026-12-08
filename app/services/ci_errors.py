@@ -18,3 +18,10 @@ class CIError(Exception):
         self.code = code
         self.detail = detail
         super().__init__(f"{code.value}: {detail}")
+
+
+class LLMUnavailable(CIError):
+    """Raised when the LLM client is not configured or the call fails."""
+
+    def __init__(self, detail: str = "LLM is not available"):
+        super().__init__(CIErrorCode.LLM_UNAVAILABLE, detail)
