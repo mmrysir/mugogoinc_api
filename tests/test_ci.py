@@ -27,23 +27,55 @@ def make_bu(**kwargs) -> SimpleNamespace:
 
 
 def test_check_readiness_ready():
-    assert check_readiness(make_bu()) == []
+    blockers, warnings = check_readiness(make_bu())
+    assert blockers == []
+    assert warnings == []
 
 
-def test_check_readiness_missing_coordinates():
-    missing = check_readiness(make_bu(latitude=None, longitude=None))
-    assert "coordinates" in missing
+def test_check_readiness_missing_coordinates_is_blocker():
+    blockers, warnings = check_readiness(make_bu(latitude=None, longitude=None, country_code=None))
+    assert "coordinates" in blockers
+    # country_code becomes a blocker only when coordinates are missing
+    assert "country_code" in blockers
 
 
 def test_check_readiness_missing_primary_type():
-    missing = check_readiness(make_bu(primary_type=None, google_category=None, industry=None))
-    assert "primary_type" in missing
+    blockers, _ = check_readiness(make_bu(primary_type=None, google_category=None, industry=None))
+    assert "primary_type" in blockers
 
 
-def test_check_readiness_missing_country_and_city():
-    missing = check_readiness(make_bu(country_code=None, city=None))
-    assert "country_code" in missing
-    assert "city" in missing
+def test_check_readiness_country_code_is_warning_when_coords_exist():
+    blockers, warnings = check_readiness(make_bu(country_code=None))
+    assert "coordinates" not in blockers
+    assert "country_code" in warnings
+
+
+def test_check_readiness_missing_city_is_warning():
+    blockers, warnings = check_readiness(make_bu(city=None))
+    assert "city" in warnings
+    assert "city" not in blockers
+
+
+# ── derive_country_code ───────────────────────────────────────────────────────
+
+
+def test_derive_country_from_phone_prefix():
+    from app.services.ci_readiness import derive_country_code
+
+    assert derive_country_code(make_bu(target_country=None, owner_whatsapp_number="+255776583434", phone="+255776583434", city="Zanzibar")) == "TZ"
+    assert derive_country_code(make_bu(target_country=None, owner_whatsapp_number="0758808689", phone="+254721902248", city="Nairobi")) == "KE"
+
+
+def test_derive_country_from_city_fallback():
+    from app.services.ci_readiness import derive_country_code
+
+    assert derive_country_code(make_bu(target_country=None, owner_whatsapp_number="", phone="", city="Nairobi")) == "KE"
+
+
+def test_derive_country_unresolvable():
+    from app.services.ci_readiness import derive_country_code
+
+    assert derive_country_code(make_bu(target_country=None, owner_whatsapp_number="", phone="", city="")) is None
 
 
 # ── build_google_places_query (no hardcoded region) ───────────────────────────

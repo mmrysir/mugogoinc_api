@@ -47,12 +47,12 @@ def _ci_error_to_http(e: CIError) -> HTTPException:
 
 
 def _require_ci_ready(bu: BusinessUnit) -> None:
-    """Raise a 422 not_ready response if the BU is missing CI anchors."""
-    missing = check_readiness(bu)
-    if missing:
+    """Raise a 422 not_ready response if the BU is missing hard CI anchors."""
+    blockers, _warnings = check_readiness(bu)
+    if blockers:
         raise HTTPException(
             status_code=422,
-            detail={"error_code": CIErrorCode.NOT_READY.value, "detail": "Missing anchors: " + ", ".join(missing), "missing": missing},
+            detail={"error_code": CIErrorCode.NOT_READY.value, "detail": "Missing anchors: " + ", ".join(blockers), "missing": blockers},
         )
 
 
@@ -714,9 +714,8 @@ async def ci_readiness(
     bu = result.scalar_one_or_none()
     if not bu:
         raise HTTPException(status_code=404, detail="Business Unit not found.")
-    from app.services.ci_readiness import check_readiness
-    missing = check_readiness(bu)
-    return {"ready": len(missing) == 0, "missing": missing}
+    blockers, warnings = check_readiness(bu)
+    return {"ready": len(blockers) == 0, "missing": blockers, "warnings": warnings}
 
 
 @router.get("/{bu_id}/ci/latest")
