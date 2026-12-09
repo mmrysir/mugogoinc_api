@@ -182,6 +182,17 @@ async def update_business_unit_full_profile(
     updates.pop("google_business_rating", None)
     updates.pop("google_business_review_count", None)
 
+    # A GBP identifies exactly one business. Refuse to bind a profile that is
+    # already attached to another BU (prevents shared coordinates/reviews).
+    from app.services.ci_integrity import conflict_detail, find_gbp_conflict
+
+    if updates.get("google_business_place_id"):
+        other = await find_gbp_conflict(
+            db, updates["google_business_place_id"], exclude_bu_id=bu.id
+        )
+        if other is not None:
+            raise HTTPException(status_code=409, detail=conflict_detail(other))
+
     # Detect GBP identifier changes to prevent stale metadata leakage
     gbp_changed = False
     if "google_business_place_id" in updates and updates["google_business_place_id"] != bu.google_business_place_id:

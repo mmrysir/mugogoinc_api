@@ -41,12 +41,26 @@ from app.services.ci_coordinates import (
 from app.services.places import extract_coords_from_map_url_or_redirect
 
 
-def _set_meta(bu: BusinessUnit, source: Optional[str], pending: bool) -> None:
+def _set_meta(bu: BusinessUnit, source: Optional[str], pending: bool) -> bool:
+    """Record provenance without ever downgrading a trusted source.
+
+    Returns True when the metadata changed. A ``manual`` / ``gbp`` / ``map_url``
+    anchor is immutable here: re-running the backfill must not relabel it.
+    """
     meta = dict(bu.extra_metadata or {})
-    if source:
+    recorded = meta.get("coordinate_source")
+    if recorded in TRUSTED_SOURCES and source not in TRUSTED_SOURCES:
+        return False
+    changed = False
+    if source and recorded != source:
         meta["coordinate_source"] = source
-    meta["ci_geocode_pending"] = pending
-    bu.extra_metadata = meta
+        changed = True
+    if meta.get("ci_geocode_pending") != pending:
+        meta["ci_geocode_pending"] = pending
+        changed = True
+    if changed:
+        bu.extra_metadata = meta
+    return changed
 
 
 async def main(apply: bool) -> None:
@@ -60,6 +74,11 @@ async def main(apply: bool) -> None:
 
         for bu in bus:
             if bu.latitude is not None and bu.longitude is not None:
+                recorded = (bu.extra_metadata or {}).get("coordinate_source")
+                if recorded in TRUSTED_SOURCES:
+                    # Trusted anchors (manual / gbp / map_url) are immutable.
+                    trusted.append((bu.name, bu.latitude, bu.longitude, recorded))
+                    continue
                 source = classify_coordinate_source(bu)
                 if source in TRUSTED_SOURCES:
                     trusted.append((bu.name, bu.latitude, bu.longitude, source))

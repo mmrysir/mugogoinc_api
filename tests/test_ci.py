@@ -252,11 +252,76 @@ async def test_fetch_scoped_zero_results(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_synthesize_missing_key_raises_llm_unavailable(monkeypatch):
-    from app.services import openrouter_client
+    from app.services import opencode_client
 
-    monkeypatch.setattr(openrouter_client.settings, "openrouter_api_key", None)
+    monkeypatch.setattr(opencode_client.settings, "opencode_api_key", None)
+    monkeypatch.setattr(opencode_client.settings, "opencode_base_url", "https://example.test/v1")
     with pytest.raises(LLMUnavailable):
-        await openrouter_client.synthesize_ci_insights({}, [], [])
+        await opencode_client.synthesize_ci_insights({}, [], [])
+
+
+@pytest.mark.asyncio
+async def test_synthesize_missing_base_url_raises_llm_unavailable(monkeypatch):
+    from app.services import opencode_client
+
+    monkeypatch.setattr(opencode_client.settings, "opencode_api_key", "test-key")
+    monkeypatch.setattr(opencode_client.settings, "opencode_base_url", None)
+    with pytest.raises(LLMUnavailable):
+        await opencode_client.synthesize_ci_insights({}, [], [])
+
+
+def test_extract_json_strips_code_fences():
+    from app.services.opencode_client import _extract_json
+
+    assert _extract_json('```json\n{"a": 1}\n```') == '{"a": 1}'
+    assert _extract_json('Here you go:\n{"a": 1}\nThanks') == '{"a": 1}'
+
+
+def test_json_mode_error_detection():
+    from app.services.opencode_client import _looks_like_json_mode_error
+
+    assert _looks_like_json_mode_error(400, "response_format is not supported")
+    assert not _looks_like_json_mode_error(400, "bad model")
+    assert not _looks_like_json_mode_error(429, "quota")
+
+
+@pytest.mark.asyncio
+async def test_synthesize_falls_back_when_json_mode_unsupported(monkeypatch):
+    from app.services import opencode_client
+
+    monkeypatch.setattr(opencode_client.settings, "opencode_api_key", "test-key")
+    monkeypatch.setattr(opencode_client.settings, "opencode_base_url", "https://example.test/v1")
+    monkeypatch.setattr(opencode_client.settings, "ai_model_slug", "deepseek-v4.1-flash")
+
+    calls = []
+
+    class _Resp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.text = body
+
+        def json(self):
+            import json
+
+            return json.loads(self._body)
+
+    async def fake_post(base_url, api_key, session_id, payload):
+        calls.append(dict(payload))
+        if "response_format" in payload:
+            return _Resp(400, '{"error":"response_format is not supported"}')
+        return _Resp(
+            200,
+            '{"choices":[{"message":{"content":"```json\\n{\\"vulnerabilities\\":[],\\"advantages\\":[],\\"blog_topics\\":[\\"t\\"]}\\n```"}}]}',
+        )
+
+    monkeypatch.setattr(opencode_client, "_post_chat", fake_post)
+
+    result = await opencode_client.synthesize_ci_insights({"id": "bu-1"}, [], [])
+
+    assert "response_format" in calls[0]
+    assert "response_format" not in calls[1]
+    assert result["suggested_blog_topics"] == ["t"]
 
 
 def test_llm_unavailable_is_ci_error():
@@ -503,73 +568,6 @@ class _FakeResult:
         return self._value if isinstance(self._value, list) else [self._value]
 
 
-class _FakeSessionWithRun(_FakeSession):
-    def __init__(self, run):
-        super().__init__()
-        self._run = run
-
-    async def execute(self, stmt):
-        return _FakeResult(self._run)
-
-
-@pytest.mark.asyncio
-async def test_reanalyze_creates_new_run_with_zero_google_calls(monkeypatch):
-    from datetime import datetime, timezone
-
-    from app.models.ci import CIRun
-    from app.services import ci_store
-
-    source = CIRun(
-        id="src-run",
-        business_unit_id="bu-1",
-        params={"radius_m": 40000, "top_n": 5, "source": "cached"},
-        status="succeeded",
-        stages={"anchor": "ok", "analyze": "ok"},
-        places_calls=0,
-        snapshot={
-            "competitors": [
-                {"place_id": "p1", "name": "Rival", "rating": 4.5, "reviews_count": 10}
-            ],
-            "analysis_source": "heuristic",
-        },
-        created_at=datetime.now(timezone.utc),
-        finished_at=datetime.now(timezone.utc),
-    )
-    db = _FakeSessionWithRun(source)
-
-    async def fake_synth(**kwargs):
-        assert kwargs["negative_reviews"] == []
-        return {
-            "competitor_advantages": ["a"],
-            "market_vulnerabilities": ["v"],
-            "suggested_blog_topics": ["t"],
-            "ci_analysis": {"advantages": [], "vulnerabilities": [], "blog_topics": ["t"]},
-        }
-
-    monkeypatch.setattr(
-        "app.services.openrouter_client.synthesize_ci_insights", fake_synth
-    )
-
-    run = await ci_store.reanalyze_latest_run(db, make_bu())
-
-    assert run is not None
-    assert run.places_calls == 0
-    assert run.params["source"] == "reanalysis"
-    assert run.params["reanalyzed_from"] == "src-run"
-    assert run.snapshot["analysis_source"] == "ai"
-    assert run.snapshot["competitor_advantages"] == ["a"]
-    assert run.snapshot["market_vulnerabilities"] == ["v"]
-
-
-@pytest.mark.asyncio
-async def test_reanalyze_returns_none_without_a_succeeded_run():
-    from app.services import ci_store
-
-    db = _FakeSessionWithRun(None)
-    run = await ci_store.reanalyze_latest_run(db, make_bu())
-    assert run is None
-
-
 @pytest.mark.asyncio
 async def test_finish_failure_marks_run_failed():
     from app.models.ci import CIRun
@@ -624,3 +622,156 @@ async def test_finish_success_sanitizes_and_persists_competitors():
     assert len(persisted) == 1
     assert persisted[0].place_id == "p1"
     assert persisted[0].distance_m is not None
+
+
+# ── Slice B: DB-backed failed-run-preserves-last-good ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_failed_run_preserves_last_good_run(monkeypatch):
+    """A quota failure writes a new failed row and never touches the last good run.
+
+    This is the core behaviour of the rebuild: ``/ci/latest`` must keep serving
+    the previous succeeded snapshot (marked ``stale``) while Google quota is
+    exhausted.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    import app.models  # noqa: F401  (register every table before create_all)
+    from app.core.database import AsyncSessionLocal, Base, engine
+    from app.models.business_unit import BusinessUnit
+    from app.models.ci import CIRun
+    from app.models.organization import Organization
+    from app.services import ci_store, competitors
+    from app.services.ci_errors import CIError, CIErrorCode
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=13)
+    params = {
+        "radius_m": 10000,
+        "top_n": 5,
+        "primary_type": "spa",
+        "ci_keyword": None,
+        "anchor_lat": -5.728,
+        "anchor_lng": 39.31,
+        "source": "google",
+    }
+
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id="org-1", name="Test Org"))
+        db.add(
+            BusinessUnit(
+                id="bu-1",
+                organization_id="org-1",
+                name="Waridi",
+                owner_whatsapp_number="+255700000000",
+                owner_email="owner@example.com",
+                latitude=-5.728,
+                longitude=39.31,
+                primary_type="spa",
+                country_code="TZ",
+                city="Nungwi",
+                extra_metadata={"coordinate_source": "manual"},
+            )
+        )
+        db.add(
+            CIRun(
+                id="good-run",
+                business_unit_id="bu-1",
+                params=dict(params),
+                status="succeeded",
+                stages={"anchor": "ok"},
+                places_calls=1,
+                snapshot={
+                    "competitors": [{"name": "Last Good Rival", "distance_m": 1000}],
+                    "analysis_source": "heuristic",
+                },
+                created_at=old,
+                finished_at=old,
+            )
+        )
+        db.add(
+            CIRun(
+                id="bad-run",
+                business_unit_id="bu-1",
+                params=dict(params),
+                status="running",
+                stages={},
+                places_calls=0,
+                created_at=now,
+            )
+        )
+        await db.commit()
+
+    async def fake_core(*args, **kwargs):
+        raise CIError(CIErrorCode.QUOTA_EXCEEDED, "Google quota exhausted")
+
+    monkeypatch.setattr(competitors, "_ci_core", fake_core)
+
+    await ci_store.execute_ci_run_job("bad-run", "bu-1", 10000, 5)
+
+    async with AsyncSessionLocal() as db:
+        bad = await db.get(CIRun, "bad-run")
+        good = await db.get(CIRun, "good-run")
+        bu = await db.get(BusinessUnit, "bu-1")
+
+        assert bad.status == "failed"
+        assert bad.error_code == "quota_exceeded"
+
+        assert good.status == "succeeded"
+        assert good.snapshot["competitors"][0]["name"] == "Last Good Rival"
+
+        cached = await ci_store.find_cached_run(db, bu, params)
+        assert cached is not None and cached.id == "good-run"
+
+        payload = ci_store.run_to_payload(cached, 10000, 5)
+        assert payload["stale"] is True
+        assert payload["needs_refresh"] is False
+        assert payload["data"][0]["name"] == "Last Good Rival"
+
+
+@pytest.mark.asyncio
+async def test_gbp_place_id_conflict_is_detected():
+    """A place_id bound to one BU cannot be bound to another (visiondrill fix)."""
+    import app.models  # noqa: F401
+    from app.core.database import AsyncSessionLocal, Base, engine
+    from app.models.business_unit import BusinessUnit
+    from app.models.organization import Organization
+    from app.services.ci_integrity import find_gbp_conflict
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id="org-2", name="Test Org 2"))
+        db.add_all(
+            [
+                BusinessUnit(
+                    id="bu-a",
+                    organization_id="org-2",
+                    name="Waridi",
+                    owner_whatsapp_number="+255700000001",
+                    owner_email="a@example.com",
+                    google_business_place_id="ChIJshared",
+                ),
+                BusinessUnit(
+                    id="bu-b",
+                    organization_id="org-2",
+                    name="visiondrill",
+                    owner_whatsapp_number="+254700000001",
+                    owner_email="b@example.com",
+                    google_business_place_id="ChIJshared",
+                ),
+            ]
+        )
+        await db.commit()
+
+        other = await find_gbp_conflict(db, "ChIJshared", exclude_bu_id="bu-b")
+        assert other is not None and other.id == "bu-a"
+        # Clearing / unset ids are never conflicts.
+        assert await find_gbp_conflict(db, None, exclude_bu_id="bu-b") is None

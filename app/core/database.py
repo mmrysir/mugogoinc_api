@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncGenerator
 
 from sqlalchemy import text
+from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -30,11 +31,21 @@ class Base(DeclarativeBase):
 engine_kwargs = {
     "echo": settings.app_env == "development",
     "future": True,
-    "pool_size": 20,
-    "max_overflow": 10,
-    "pool_pre_ping": True,
-    "pool_recycle": 1800,
 }
+# SQLite (used by the isolated test suite) does not accept QueuePool sizing
+# arguments. Production Postgres keeps the tuned pool.
+if settings.database_url.startswith("sqlite"):
+    # No cross-event-loop pooled connections in the isolated test suite.
+    engine_kwargs["poolclass"] = NullPool
+else:
+    engine_kwargs.update(
+        {
+            "pool_size": 20,
+            "max_overflow": 10,
+            "pool_pre_ping": True,
+            "pool_recycle": 1800,
+        }
+    )
 
 engine: AsyncEngine = create_async_engine(
     settings.database_url,

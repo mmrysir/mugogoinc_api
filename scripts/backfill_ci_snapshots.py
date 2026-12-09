@@ -69,10 +69,20 @@ async def main(apply: bool) -> None:
     async with AsyncSessionLocal() as db:
         bus = list((await db.execute(select(BusinessUnit).order_by(BusinessUnit.name))).scalars().all())
 
-        existing = (await db.execute(select(CIRun).where(CIRun.status == "succeeded"))).scalars().all()
+        # Include every status: a previously migrated run that later failed must
+        # still block a duplicate on re-run.
+        existing = (await db.execute(select(CIRun))).scalars().all()
         seen = {
-            (r.business_unit_id, (r.params or {}).get("legacy_fetched_at"))
+            (
+                r.business_unit_id,
+                (r.params or {}).get("legacy_key")
+                or (r.params or {}).get("legacy_fetched_at"),
+            )
             for r in existing
+            # Include runs created by the first migration (which predates
+            # ``legacy_migrated``) as well as the new marker.
+            if (r.params or {}).get("legacy_migrated")
+            or (r.params or {}).get("legacy_fetched_at")
         }
 
         migrated: list[tuple] = []
@@ -97,10 +107,14 @@ async def main(apply: bool) -> None:
                 continue
 
             fetched_raw = ci.get("last_fetched_at") or ci.get("audited_at")
-            key = (bu.id, fetched_raw)
+            # Stable key even when the legacy snapshot has no timestamp, so a
+            # second --apply can never create a duplicate run.
+            legacy_key = str(fetched_raw) if fetched_raw else "legacy:no-timestamp"
+            key = (bu.id, legacy_key)
             if key in seen:
                 skipped_duplicate.append(bu.name)
                 continue
+            seen.add(key)
 
             fetched_at = _parse_dt(fetched_raw) or datetime.now(timezone.utc)
             scope = _as_dict(ci.get("scope_config"))
@@ -108,6 +122,8 @@ async def main(apply: bool) -> None:
             top_n = int(scope.get("competitor_limit") or bu.competitor_limit or 5)
 
             params = build_run_params(bu, radius, top_n, source="cached")
+            params["legacy_migrated"] = True
+            params["legacy_key"] = legacy_key
             params["legacy_fetched_at"] = fetched_raw
 
             snapshot = sanitize_snapshot(ci)
