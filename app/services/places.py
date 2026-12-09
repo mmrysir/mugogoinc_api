@@ -321,6 +321,77 @@ async def fetch_google_place_details(
 
     return None
 
+async def search_places_near(
+    lat: float,
+    lng: float,
+    query: str,
+    radius_m: float = 150.0,
+    api_key: Optional[str] = None,
+) -> list[dict]:
+    """Search Places (New) around a trusted anchor and return normalized rows.
+
+    Used only by the conservative auto-bind job. It never guesses: the caller
+    still enforces the distance and name-match thresholds.
+    """
+    text = (query or "").strip()
+    if not text:
+        return []
+    key = (api_key or _api_key() or "").strip()
+    if not key:
+        return []
+
+    url = "https://places.googleapis.com/v1/places:searchText"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": key,
+        "X-Goog-FieldMask": (
+            "places.id,places.displayName,places.location,places.rating,"
+            "places.userRatingCount,places.googleMapsUri,places.formattedAddress"
+        ),
+    }
+    payload: Dict[str, Any] = {
+        "textQuery": text,
+        "maxResultCount": 10,
+        "locationRestriction": {
+            "circle": {
+                "center": {"latitude": float(lat), "longitude": float(lng)},
+                "radius": float(max(radius_m, 1.0)),
+            }
+        },
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                logger.warning(
+                    "[PLACES_API] Nearby text search failed: %d - %s",
+                    resp.status_code,
+                    resp.text[:200],
+                )
+                return []
+            places = resp.json().get("places", []) or []
+    except Exception as exc:
+        logger.warning("[PLACES_API] Nearby text search error: %s", exc)
+        return []
+
+    results: list[dict] = []
+    for place in places:
+        location = place.get("location") or {}
+        results.append(
+            {
+                "place_id": place.get("id"),
+                "name": (place.get("displayName") or {}).get("text"),
+                "latitude": location.get("latitude"),
+                "longitude": location.get("longitude"),
+                "rating": place.get("rating"),
+                "review_count": place.get("userRatingCount"),
+                "map_url": place.get("googleMapsUri"),
+                "address": place.get("formattedAddress"),
+            }
+        )
+    return results
+
+
 async def geocode_city_anchor(city: str) -> tuple[float, float] | None:
     """Resolve a city name to lat/lng via Google Places Text Search."""
     if not city:

@@ -181,6 +181,7 @@ async def update_business_unit_full_profile(
     updates = payload.model_dump(exclude_unset=True)
     updates.pop("google_business_rating", None)
     updates.pop("google_business_review_count", None)
+    confirm_coordinates = bool(updates.pop("confirm_coordinates", False))
     metadata_update = updates.pop("metadata", None)
 
     # A GBP identifies exactly one business. Refuse to bind a profile that is
@@ -201,29 +202,39 @@ async def update_business_unit_full_profile(
     if "google_business_map_url" in updates and updates["google_business_map_url"] != bu.google_business_map_url:
         gbp_changed = True
 
+    # Provenance is only promoted when the coordinates actually change or the
+    # user explicitly confirms them. Re-saving pre-filled provisional values
+    # must not turn a city geocode into a trusted anchor.
+    from app.services.ci_coordinates import (
+        apply_coordinate_provenance,
+        coordinates_trusted,
+    )
+
+    provenance_changed = apply_coordinate_provenance(
+        bu, updates, confirm_coordinates
+    )
+
     for field, value in updates.items():
         setattr(bu, field, value)
 
-    # Merge any explicit metadata patch, then treat coordinates saved through
-    # the UI as a trusted manual anchor. This must happen even when the
-    # submitted values equal what is already stored: a manual save is an
-    # explicit confirmation of the anchor. Reassign the dict so the JSON
-    # column is marked dirty (in-place mutation would not persist).
-    meta = dict(bu.extra_metadata or {})
-    meta_changed = False
     if isinstance(metadata_update, dict):
+        meta = dict(bu.extra_metadata or {})
         meta.update(metadata_update)
-        meta_changed = True
-    if "latitude" in updates or "longitude" in updates:
-        if bu.latitude is not None and bu.longitude is not None:
-            meta["coordinate_source"] = "manual"
-            meta["ci_geocode_pending"] = False
-        else:
-            meta.pop("coordinate_source", None)
-            meta["ci_geocode_pending"] = True
-        meta_changed = True
-    if meta_changed:
         bu.extra_metadata = meta
+
+    # First trusted-coordinate save: try a conservative auto-bind. Never guess;
+    # a failure here must not block the profile save.
+    if (
+        provenance_changed
+        and not (bu.google_business_place_id or "").strip()
+        and coordinates_trusted(bu)
+    ):
+        try:
+            from app.services.ci_autobind import autobind_place_id
+
+            await autobind_place_id(db, bu)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Place ID auto-bind failed for %s: %s", bu.id, exc)
 
     # Clear stale GBP metadata when identifiers change
     if gbp_changed:

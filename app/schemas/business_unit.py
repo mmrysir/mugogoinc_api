@@ -49,6 +49,9 @@ class BusinessUnitUpdate(BaseModel):
     country_code: Optional[str] = Field(None, max_length=2)
     latitude: Optional[float] = Field(None, ge=-90, le=90)
     longitude: Optional[float] = Field(None, ge=-180, le=180)
+    # Explicit "I verified these coordinates on Google Maps" confirmation. It is
+    # required to promote pre-filled provisional coordinates to `manual`.
+    confirm_coordinates: Optional[bool] = None
     metadata: Optional[Dict[str, Any]] = None
     phone: Optional[str] = Field(None, max_length=50)
     # GSC OAuth fields (write-only; tokens are never returned in responses)

@@ -21,6 +21,7 @@ def make_bu(**kwargs) -> SimpleNamespace:
         country_code="TZ",
         city="Zanzibar",
         google_business_map_url=None,
+        google_business_place_id="ChIJtestplace",
         digital_footprint_metrics={},
         extra_metadata={"coordinate_source": "manual"},
     )
@@ -890,7 +891,9 @@ async def test_backfill_ci_snapshots_is_idempotent_and_prunes_duplicates():
 # ── Coordinate provenance: UI save must mark the anchor manual ────────────────
 
 
-async def _seed_bu_with_coords(org_id: str, bu_id: str) -> None:
+async def _seed_bu_with_coords(
+    org_id: str, bu_id: str, source: str = "unknown"
+) -> None:
     """Seed a BU whose coords already equal the value the owner will re-save.
 
     Mirrors beach holiday: coordinates present but ``coordinate_source`` is
@@ -919,7 +922,7 @@ async def _seed_bu_with_coords(org_id: str, bu_id: str) -> None:
                 primary_type="tour_operator",
                 country_code="TZ",
                 city="Zanzibar",
-                extra_metadata={"coordinate_source": "unknown", "ci_geocode_pending": True},
+                extra_metadata={"coordinate_source": source, "ci_geocode_pending": True},
             )
         )
         await db.commit()
@@ -968,7 +971,11 @@ async def test_tenant_patch_persists_manual_coordinate_source():
         await update_business_unit_full_profile(
             "org-coord-tenant",
             "bu-coord-tenant",
-            BusinessUnitUpdate(latitude=-5.8758493, longitude=39.3478609),
+            BusinessUnitUpdate(
+                latitude=-5.8758493,
+                longitude=39.3478609,
+                confirm_coordinates=True,
+            ),
             db,
             _super_admin(),
         )
@@ -987,7 +994,11 @@ async def test_patch_business_unit_persists_manual_coordinate_source():
     async with AsyncSessionLocal() as db:
         await update_business_unit(
             "bu-coord-patch",
-            BusinessUnitUpdate(latitude=-5.8758493, longitude=39.3478609),
+            BusinessUnitUpdate(
+                latitude=-5.8758493,
+                longitude=39.3478609,
+                confirm_coordinates=True,
+            ),
             db,
             _super_admin(),
         )
@@ -1006,9 +1017,522 @@ async def test_put_profile_persists_manual_coordinate_source():
     async with AsyncSessionLocal() as db:
         await update_business_unit_profile(
             "bu-coord-put",
-            BusinessUnitUpdate(latitude=-5.8758493, longitude=39.3478609),
+            BusinessUnitUpdate(
+                latitude=-5.8758493,
+                longitude=39.3478609,
+                confirm_coordinates=True,
+            ),
             db,
             _super_admin(),
         )
 
     await _assert_manual("bu-coord-put")
+
+
+# ── Provenance is only promoted on change or explicit confirmation ────────────
+
+
+@pytest.mark.asyncio
+async def test_unrelated_save_leaves_provisional_coordinates_untouched():
+    """Saving a non-coordinate field must not trust a city geocode."""
+    from app.core.database import AsyncSessionLocal
+    from app.models.business_unit import BusinessUnit
+    from app.routers.business_unit_audits import update_business_unit_full_profile
+    from app.schemas.business_unit import BusinessUnitUpdate
+
+    await _seed_bu_with_coords(
+        "org-coord-unrelated", "bu-coord-unrelated", source="city_geocode"
+    )
+
+    async with AsyncSessionLocal() as db:
+        await update_business_unit_full_profile(
+            "org-coord-unrelated",
+            "bu-coord-unrelated",
+            BusinessUnitUpdate(name="beach holiday renamed"),
+            db,
+            _super_admin(),
+        )
+
+    async with AsyncSessionLocal() as db:
+        bu = await db.get(BusinessUnit, "bu-coord-unrelated")
+        meta = bu.extra_metadata or {}
+        assert meta.get("coordinate_source") == "city_geocode"
+        assert meta.get("ci_geocode_pending") is True
+
+
+@pytest.mark.asyncio
+async def test_resaving_prefilled_coordinates_without_confirm_does_not_promote():
+    from app.core.database import AsyncSessionLocal
+    from app.models.business_unit import BusinessUnit
+    from app.routers.business_unit_audits import update_business_unit_full_profile
+    from app.schemas.business_unit import BusinessUnitUpdate
+
+    await _seed_bu_with_coords(
+        "org-coord-prefilled", "bu-coord-prefilled", source="city_geocode"
+    )
+
+    async with AsyncSessionLocal() as db:
+        await update_business_unit_full_profile(
+            "org-coord-prefilled",
+            "bu-coord-prefilled",
+            BusinessUnitUpdate(latitude=-5.8758493, longitude=39.3478609),
+            db,
+            _super_admin(),
+        )
+
+    async with AsyncSessionLocal() as db:
+        bu = await db.get(BusinessUnit, "bu-coord-prefilled")
+        meta = bu.extra_metadata or {}
+        assert meta.get("coordinate_source") == "city_geocode"
+        assert meta.get("ci_geocode_pending") is True
+
+
+@pytest.mark.asyncio
+async def test_changed_coordinate_promotes_to_manual():
+    from app.core.database import AsyncSessionLocal
+    from app.models.business_unit import BusinessUnit
+    from app.routers.business_unit_audits import update_business_unit_full_profile
+    from app.schemas.business_unit import BusinessUnitUpdate
+
+    await _seed_bu_with_coords(
+        "org-coord-changed", "bu-coord-changed", source="city_geocode"
+    )
+
+    async with AsyncSessionLocal() as db:
+        await update_business_unit_full_profile(
+            "org-coord-changed",
+            "bu-coord-changed",
+            BusinessUnitUpdate(latitude=-5.8, longitude=39.3),
+            db,
+            _super_admin(),
+        )
+
+    async with AsyncSessionLocal() as db:
+        bu = await db.get(BusinessUnit, "bu-coord-changed")
+        meta = bu.extra_metadata or {}
+        assert bu.latitude == pytest.approx(-5.8)
+        assert bu.longitude == pytest.approx(39.3)
+        assert meta.get("coordinate_source") == "manual"
+        assert meta.get("ci_geocode_pending") is False
+
+
+# ── Client rating resolution and null-safe statistics ────────────────────────
+
+
+def test_client_rating_resolution_live_then_stored_then_missing():
+    from app.services.ci_stats import resolve_client_rating
+
+    bu = make_bu(google_business_rating=4.7, google_business_review_count=88)
+
+    stored = resolve_client_rating(bu)
+    assert stored == {"rating": 4.7, "review_count": 88, "source": "stored"}
+
+    live = resolve_client_rating(bu, {"rating": 4.2, "review_count": 5})
+    assert live == {"rating": 4.2, "review_count": 5, "source": "live"}
+
+    missing = resolve_client_rating(
+        make_bu(google_business_rating=None, google_business_review_count=None)
+    )
+    assert missing == {"rating": None, "review_count": None, "source": "missing"}
+
+
+def test_zero_rating_is_missing_not_zero():
+    from app.services.ci_stats import resolve_client_rating
+
+    assert resolve_client_rating(make_bu(google_business_rating=0.0))["rating"] is None
+
+
+def _fixture_competitors():
+    return [
+        {
+            "name": "A",
+            "rating": 4.5,
+            "reviews_count": 100,
+            "distance_m": 100,
+            "social_links": {},
+        },
+        {
+            "name": "B",
+            "rating": None,
+            "reviews_count": 0,
+            "distance_m": 200,
+            "social_links": {},
+        },
+        {
+            "name": "C",
+            "rating": 3.5,
+            "reviews_count": 50,
+            "distance_m": 300,
+            "social_links": {},
+        },
+    ]
+
+
+def test_market_average_uses_rated_competitors_only():
+    from app.services.ci_stats import compute_market_stats
+
+    stats = compute_market_stats(4.0, 10, _fixture_competitors(), 2)
+
+    # Mean of 4.5 and 3.5; the unrated competitor is excluded.
+    assert stats["market_avg_rating"] == 4.0
+    assert stats["market_rated_count"] == 2
+    assert stats["sentiment_delta"] == 0.0
+    assert stats["market_rank"] == 2
+    assert stats["total_evaluated"] == 4
+    assert stats["pillar_grade"] is not None
+    # Card average and matrix benchmark are the same number.
+    assert stats["advantage_matrix"][0]["market_benchmark"].startswith("4.00")
+
+
+def test_null_client_rating_excluded_from_rank_delta_and_grade():
+    from app.services.ci_stats import compute_market_stats
+
+    stats = compute_market_stats(None, None, _fixture_competitors(), 0)
+
+    assert stats["market_avg_rating"] == 4.0
+    assert stats["sentiment_delta"] is None
+    assert stats["market_rank"] is None
+    assert stats["pillar_grade"] is None
+    assert stats["total_evaluated"] == 3
+
+    reputation, review_volume, _social = stats["advantage_matrix"]
+    assert reputation["status"] == "unrated"
+    assert review_volume["status"] == "unrated"
+    assert reputation["client_value"] == "Rating unavailable"
+    assert "review campaign" not in review_volume["pitch_wedge"].lower()
+
+
+def test_run_to_payload_stats_follow_displayed_slice():
+    from datetime import datetime, timezone
+
+    from app.services.ci_store import run_to_payload
+
+    snapshot = {
+        "client_rating": 4.0,
+        "client_rating_source": "stored",
+        "client_review_count": 20,
+        "client_socials": 2,
+        "competitors": [
+            {"name": "A", "rating": 5.0, "reviews_count": 10, "distance_m": 100},
+            {"name": "B", "rating": 4.0, "reviews_count": 20, "distance_m": 200},
+            {"name": "C", "rating": 3.0, "reviews_count": 30, "distance_m": 300},
+            {"name": "D", "rating": None, "reviews_count": 0, "distance_m": 400},
+            {"name": "E", "rating": 2.0, "reviews_count": 40, "distance_m": 500},
+        ],
+    }
+    run = SimpleNamespace(
+        id="run-slice",
+        snapshot=snapshot,
+        params={"radius_m": 10000, "top_n": 5, "source": "google"},
+        created_at=datetime.now(timezone.utc),
+        stages={},
+    )
+
+    payload = run_to_payload(run, requested_radius_m=10000, requested_top_n=3)
+    full = payload["full"]
+
+    assert [c["name"] for c in payload["data"]] == ["A", "B", "C"]
+    # Hand-computed: mean(5.0, 4.0, 3.0) = 4.0; one rival above 4.0.
+    assert full["market_avg_rating"] == 4.0
+    assert full["market_rated_count"] == 3
+    assert full["sentiment_delta"] == 0.0
+    assert full["pillar_summary"]["market_rank"] == 2
+    assert full["pillar_summary"]["total_evaluated"] == 4
+    assert full["client_rating_source"] == "stored"
+
+    # Narrower slice: the denominator and average follow the visible rows.
+    narrower = run_to_payload(run, requested_radius_m=10000, requested_top_n=2)
+    assert narrower["full"]["market_avg_rating"] == 4.5
+    assert narrower["full"]["pillar_summary"]["total_evaluated"] == 3
+    assert narrower["full"]["pillar_summary"]["market_rank"] == 2
+
+
+def test_run_to_payload_falls_back_to_stored_rating_for_legacy_snapshot():
+    from datetime import datetime, timezone
+
+    from app.services.ci_store import run_to_payload
+
+    run = SimpleNamespace(
+        id="run-legacy",
+        snapshot={
+            "client_rating": 0.0,
+            "competitors": [
+                {"name": "A", "rating": 4.5, "distance_m": 100},
+            ],
+        },
+        params={"radius_m": 10000, "top_n": 5, "source": "google"},
+        created_at=datetime.now(timezone.utc),
+        stages={},
+    )
+    bu = make_bu(google_business_rating=4.6, google_business_review_count=77)
+
+    payload = run_to_payload(run, 10000, 5, bu=bu)
+
+    assert payload["client_rating"] == 4.6
+    assert payload["client_rating_source"] == "stored"
+    assert payload["full"]["sentiment_delta"] == 0.1
+
+
+def test_check_readiness_warns_when_place_id_missing():
+    blockers, warnings = check_readiness(make_bu(google_business_place_id=None))
+    assert "coordinates" not in blockers
+    assert "place_id_missing" in warnings
+
+
+# ── Conservative Place ID auto-bind ─────────────────────────────────────────
+
+
+class _EmptyDB:
+    async def execute(self, *args, **kwargs):
+        return _FakeResult(None)
+
+
+class _ConflictDB:
+    def __init__(self, other):
+        self._other = other
+
+    async def execute(self, *args, **kwargs):
+        return _FakeResult(self._other)
+
+
+def _autobind_bu(**kwargs):
+    defaults = dict(
+        id="bu-autobind",
+        name="Waridi Wellness Spa",
+        latitude=-5.7280604,
+        longitude=39.3099939,
+        google_business_place_id=None,
+        google_business_rating=None,
+        google_business_review_count=None,
+        google_business_map_url=None,
+        extra_metadata={"coordinate_source": "manual"},
+    )
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+@pytest.mark.asyncio
+async def test_autobind_binds_close_name_within_150m():
+    from app.services.ci_autobind import autobind_place_id
+
+    bu = _autobind_bu()
+
+    async def fake_search(lat, lng, query, api_key=None):
+        return [
+            {
+                "place_id": "ChIJwaridi",
+                "name": "Waridi Wellness Spa",
+                "latitude": -5.7281,
+                "longitude": 39.31,
+                "rating": 4.9,
+                "review_count": 123,
+                "map_url": "https://maps.google.com/?cid=1",
+            }
+        ]
+
+    result = await autobind_place_id(_EmptyDB(), bu, search=fake_search)
+
+    assert result["status"] == "bound"
+    assert bu.google_business_place_id == "ChIJwaridi"
+    assert bu.google_business_rating == 4.9
+    assert bu.google_business_review_count == 123
+    assert bu.extra_metadata["place_id_binding"]["status"] == "bound"
+
+
+@pytest.mark.asyncio
+async def test_autobind_rejects_mismatched_name():
+    from app.services.ci_autobind import autobind_place_id
+
+    bu = _autobind_bu()
+
+    async def fake_search(lat, lng, query, api_key=None):
+        return [
+            {
+                "place_id": "ChIJwrong",
+                "name": "Completely Different Business",
+                "latitude": -5.7281,
+                "longitude": 39.31,
+                "rating": 4.9,
+                "review_count": 123,
+            }
+        ]
+
+    result = await autobind_place_id(_EmptyDB(), bu, search=fake_search)
+
+    assert result["status"] == "needs_review"
+    assert bu.google_business_place_id is None
+
+
+@pytest.mark.asyncio
+async def test_autobind_rejects_result_over_150m():
+    from app.services.ci_autobind import autobind_place_id
+
+    bu = _autobind_bu()
+
+    async def fake_search(lat, lng, query, api_key=None):
+        return [
+            {
+                "place_id": "ChIJfar",
+                "name": "Waridi Wellness Spa",
+                # ~222 m north of the anchor.
+                "latitude": -5.726,
+                "longitude": 39.3099939,
+                "rating": 4.9,
+                "review_count": 123,
+            }
+        ]
+
+    result = await autobind_place_id(_EmptyDB(), bu, search=fake_search)
+
+    assert result["status"] == "needs_review"
+    assert bu.google_business_place_id is None
+
+
+@pytest.mark.asyncio
+async def test_autobind_never_overwrites_a_bound_place_id():
+    from app.services.ci_autobind import autobind_place_id
+
+    bu = _autobind_bu()
+    other = SimpleNamespace(id="bu-waridi", name="Waridi Wellness Spa")
+
+    async def fake_search(lat, lng, query, api_key=None):
+        return [
+            {
+                "place_id": "ChIJshared",
+                "name": "Waridi Wellness Spa",
+                "latitude": -5.7281,
+                "longitude": 39.31,
+                "rating": 4.9,
+                "review_count": 123,
+            }
+        ]
+
+    result = await autobind_place_id(_ConflictDB(other), bu, search=fake_search)
+
+    assert result["status"] == "conflict"
+    assert bu.google_business_place_id is None
+    assert bu.extra_metadata["place_id_binding"]["conflicting_business_unit_id"] == "bu-waridi"
+
+
+@pytest.mark.asyncio
+async def test_partial_unique_index_rejects_shared_place_id():
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    import app.models  # noqa: F401
+    from app.core.database import AsyncSessionLocal, Base, engine
+    from app.models.business_unit import BusinessUnit
+    from app.models.organization import Organization
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(
+            text(
+                "CREATE UNIQUE INDEX uq_business_units_gbp_place_id "
+                "ON business_units (google_business_place_id) "
+                "WHERE google_business_place_id IS NOT NULL"
+            )
+        )
+
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id="org-uniq", name="Uniq Org"))
+        db.add(
+            BusinessUnit(
+                id="bu-uniq-1",
+                organization_id="org-uniq",
+                name="First",
+                owner_whatsapp_number="+255700000021",
+                owner_email="first@example.com",
+                google_business_place_id="ChIJsame",
+            )
+        )
+        await db.commit()
+
+    async with AsyncSessionLocal() as db:
+        db.add(
+            BusinessUnit(
+                id="bu-uniq-2",
+                organization_id="org-uniq",
+                name="Second",
+                owner_whatsapp_number="+255700000022",
+                owner_email="second@example.com",
+                google_business_place_id="ChIJsame",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await db.commit()
+
+
+def test_duplicate_place_id_keeper_is_the_trusted_profile():
+    """Waridi (gbp) keeps the shared Place ID; visiondrill (city geocode) loses it."""
+    from datetime import datetime, timezone
+
+    from app.services.ci_integrity import choose_place_id_keeper
+
+    waridi = {
+        "id": "bu-waridi",
+        "metadata": {"coordinate_source": "gbp"},
+        "google_business_review_count": 1,
+        "created_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
+    }
+    visiondrill = {
+        "id": "bu-visiondrill",
+        "metadata": {"coordinate_source": "city_geocode"},
+        "google_business_review_count": 1,
+        "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    }
+
+    assert choose_place_id_keeper([visiondrill, waridi])["id"] == "bu-waridi"
+
+
+def test_cleared_binding_values_removes_profile_derived_state():
+    from app.services.ci_integrity import cleared_binding_values
+
+    values = cleared_binding_values(
+        {
+            "google_business_place_id": "ChIJshared",
+            "google_business_map_url": "https://maps.google.com/?cid=1",
+            "google_business_rating": 5.0,
+            "google_business_review_count": 1,
+            "latitude": -5.72,
+            "longitude": 39.30,
+            "metadata": {"coordinate_source": "gbp", "place_id_binding": {"status": "bound"}},
+            "digital_footprint_metrics": {
+                "gbp": {"rating": 5.0},
+                "google_business": {"reviews": 1},
+                "competitive_intelligence": {"client_rating": 5.0},
+                "other": {"keep": True},
+            },
+        }
+    )
+
+    assert values["google_business_place_id"] is None
+    assert values["google_business_map_url"] is None
+    assert values["google_business_rating"] is None
+    assert values["google_business_review_count"] is None
+    assert values["latitude"] is None
+    assert values["longitude"] is None
+    assert "coordinate_source" not in values["metadata"]
+    assert values["metadata"]["ci_geocode_pending"] is True
+    assert "place_id_binding" not in values["metadata"]
+    assert values["digital_footprint_metrics"] == {"other": {"keep": True}}
+
+
+def test_cleared_binding_values_keeps_manual_coordinates():
+    from app.services.ci_integrity import cleared_binding_values
+
+    values = cleared_binding_values(
+        {
+            "google_business_place_id": "ChIJshared",
+            "latitude": -1.29,
+            "longitude": 36.82,
+            "metadata": {"coordinate_source": "manual"},
+            "digital_footprint_metrics": {},
+        }
+    )
+
+    assert values["google_business_place_id"] is None
+    assert values["metadata"]["coordinate_source"] == "manual"
+    assert "latitude" not in values
+    assert "longitude" not in values

@@ -20,6 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ci import CICompetitor, CIRun
 from app.services.ci_errors import CIError, CIErrorCode
+from app.services.ci_stats import (
+    clean_count,
+    clean_rating,
+    client_social_count,
+    compute_market_stats,
+    letter_grade,
+    resolve_client_rating,
+)
 
 CACHE_TTL_DAYS = 7
 
@@ -168,8 +176,40 @@ def filter_and_slice(snapshot: dict, radius_m: int, top_n: int) -> list:
     return rows[:top_n]
 
 
-def run_to_payload(run: CIRun, requested_radius_m: int, requested_top_n: int) -> dict:
-    """Serialize a succeeded run into the ``/ci/latest`` response shape."""
+def _client_info_from_snapshot(snapshot: dict, bu: Any = None) -> dict:
+    """Resolve the client rating for a cached run.
+
+    New snapshots carry ``client_rating_source``. Legacy snapshots may store
+    ``0.0`` for an unknown rating; that is treated as missing and falls back to
+    the BU's stored fields when available.
+    """
+    rating = clean_rating(snapshot.get("client_rating"))
+    review_count = clean_count(snapshot.get("client_review_count"))
+    source = snapshot.get("client_rating_source")
+    if rating is None and bu is not None:
+        return resolve_client_rating(bu)
+    if rating is None:
+        return {"rating": None, "review_count": review_count, "source": "missing"}
+    if source not in ("live", "stored", "missing"):
+        source = "stored"
+    if review_count is None and bu is not None:
+        review_count = clean_count(
+            getattr(bu, "google_business_review_count", None)
+        )
+    return {"rating": rating, "review_count": review_count, "source": source}
+
+
+def run_to_payload(
+    run: CIRun,
+    requested_radius_m: int,
+    requested_top_n: int,
+    bu: Any = None,
+) -> dict:
+    """Serialize a succeeded run into the ``/ci/latest`` response shape.
+
+    Rating-derived stats are recomputed over the *displayed slice* so the rank
+    denominator, market average and pillar grade always match the visible rows.
+    """
     snapshot = run.snapshot or {}
     params = run.params or {}
     fetched_radius = int(params.get("radius_m") or 0)
@@ -186,6 +226,49 @@ def run_to_payload(run: CIRun, requested_radius_m: int, requested_top_n: int) ->
             stale_reason = f"cached run is {age.days} days old (> {CACHE_TTL_DAYS} day TTL)"
 
     needs_refresh = fetched_radius < requested_radius_m or fetched_top < requested_top_n
+
+    # Recompute over the slice the user is actually looking at.
+    slice_rows = filter_and_slice(snapshot, requested_radius_m, requested_top_n)
+    client_info = _client_info_from_snapshot(snapshot, bu)
+    client_socials = snapshot.get("client_socials")
+    if client_socials is None and bu is not None:
+        client_socials = client_social_count(bu)
+    stats = compute_market_stats(
+        client_info["rating"],
+        client_info["review_count"],
+        slice_rows,
+        int(client_socials or 0),
+    )
+
+    full = copy.deepcopy(snapshot)
+    full.update(
+        {
+            "client_rating": client_info["rating"],
+            "client_rating_source": client_info["source"],
+            "client_review_count": client_info["review_count"],
+            "client_socials": int(client_socials or 0),
+            "market_avg_rating": stats["market_avg_rating"],
+            "market_rated_count": stats["market_rated_count"],
+            "sentiment_delta": stats["sentiment_delta"],
+            "pillar_grade": stats["pillar_grade"],
+            "advantage_matrix": stats["advantage_matrix"],
+        }
+    )
+    pillar_summary = dict(full.get("pillar_summary") or {})
+    pillar_summary.update(
+        {
+            "score": stats["pillar_grade"],
+            "grade": letter_grade(stats["pillar_grade"]),
+            "market_rank": stats["market_rank"],
+            "total_evaluated": stats["total_evaluated"],
+            "market_rated_count": stats["market_rated_count"],
+        }
+    )
+    full["pillar_summary"] = pillar_summary
+    semantic = dict(full.get("semantic_intelligence") or {})
+    semantic["sentiment_delta"] = stats["sentiment_delta"]
+    full["semantic_intelligence"] = semantic
+
     return {
         "run_id": run.id,
         "status": "success",
@@ -200,8 +283,14 @@ def run_to_payload(run: CIRun, requested_radius_m: int, requested_top_n: int) ->
         "needs_refresh": needs_refresh,
         "stages": run.stages or snapshot.get("stages") or {},
         "analysis_source": snapshot.get("analysis_source"),
-        "data": filter_and_slice(snapshot, requested_radius_m, requested_top_n),
-        "full": snapshot,
+        "client_rating": client_info["rating"],
+        "client_rating_source": client_info["source"],
+        "market_avg_rating": stats["market_avg_rating"],
+        "market_rated_count": stats["market_rated_count"],
+        "sentiment_delta": stats["sentiment_delta"],
+        "pillar_grade": stats["pillar_grade"],
+        "data": slice_rows,
+        "full": full,
     }
 
 

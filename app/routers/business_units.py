@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -30,6 +31,8 @@ router = APIRouter(
     tags=["Business Units"],
     dependencies=[Depends(get_current_user)],
 )
+
+logger = logging.getLogger("mugogo.business_units")
 
 
 def _ci_error_to_http(e: CIError) -> HTTPException:
@@ -131,6 +134,14 @@ async def create_business_unit(
     )
     db.add(bu)
     await db.flush()
+    # Creation rarely has coordinates, but run the conservative binder if it
+    # does. It is a no-op for an untrusted/missing anchor.
+    try:
+        from app.services.ci_autobind import autobind_place_id
+
+        await autobind_place_id(db, bu)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Place ID auto-bind failed on create for %s: %s", bu.id, exc)
     return bu
 
 
@@ -166,6 +177,7 @@ async def update_business_unit(
     import json as _json
 
     updates = body.model_dump(exclude_unset=True)
+    confirm_coordinates = bool(updates.pop("confirm_coordinates", False))
     from app.services.ci_integrity import conflict_detail, find_gbp_conflict
 
     if updates.get("google_business_place_id"):
@@ -181,19 +193,38 @@ async def update_business_unit(
         "google_business_map_url" in updates and updates["google_business_map_url"] != bu.google_business_map_url
     )
 
-    for field, value in updates.items():
-        setattr(bu, "extra_metadata" if field == "metadata" else field, value)
+    # Provenance is promoted only when the coordinates change or the user
+    # explicitly confirms them (checkbox). Re-saving pre-filled provisional
+    # values must not turn a city geocode into a trusted anchor.
+    from app.services.ci_coordinates import (
+        apply_coordinate_provenance,
+        coordinates_trusted,
+    )
 
-    # Coordinates entered/confirmed in the UI are a trusted manual anchor.
-    if "latitude" in updates or "longitude" in updates:
+    provenance_changed = apply_coordinate_provenance(
+        bu, updates, confirm_coordinates
+    )
+
+    metadata_update = updates.pop("metadata", None)
+    for field, value in updates.items():
+        setattr(bu, field, value)
+
+    if isinstance(metadata_update, dict):
         meta = dict(bu.extra_metadata or {})
-        if bu.latitude is not None and bu.longitude is not None:
-            meta["coordinate_source"] = "manual"
-            meta["ci_geocode_pending"] = False
-        else:
-            meta.pop("coordinate_source", None)
-            meta["ci_geocode_pending"] = True
+        meta.update(metadata_update)
         bu.extra_metadata = meta
+
+    if (
+        provenance_changed
+        and not (bu.google_business_place_id or "").strip()
+        and coordinates_trusted(bu)
+    ):
+        try:
+            from app.services.ci_autobind import autobind_place_id
+
+            await autobind_place_id(db, bu)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Place ID auto-bind failed for %s: %s", bu.id, exc)
 
     if gbp_changed:
         bu.google_business_rating = None
@@ -236,6 +267,7 @@ async def update_business_unit_profile(
     import json as _json
 
     updates = body.model_dump(exclude_unset=True)
+    confirm_coordinates = bool(updates.pop("confirm_coordinates", False))
     from app.services.ci_integrity import conflict_detail, find_gbp_conflict
 
     if updates.get("google_business_place_id"):
@@ -251,19 +283,38 @@ async def update_business_unit_profile(
         "google_business_map_url" in updates and updates["google_business_map_url"] != bu.google_business_map_url
     )
 
-    for field, value in updates.items():
-        setattr(bu, "extra_metadata" if field == "metadata" else field, value)
+    # Provenance is promoted only when the coordinates change or the user
+    # explicitly confirms them (checkbox). Re-saving pre-filled provisional
+    # values must not turn a city geocode into a trusted anchor.
+    from app.services.ci_coordinates import (
+        apply_coordinate_provenance,
+        coordinates_trusted,
+    )
 
-    # Coordinates entered/confirmed in the UI are a trusted manual anchor.
-    if "latitude" in updates or "longitude" in updates:
+    provenance_changed = apply_coordinate_provenance(
+        bu, updates, confirm_coordinates
+    )
+
+    metadata_update = updates.pop("metadata", None)
+    for field, value in updates.items():
+        setattr(bu, field, value)
+
+    if isinstance(metadata_update, dict):
         meta = dict(bu.extra_metadata or {})
-        if bu.latitude is not None and bu.longitude is not None:
-            meta["coordinate_source"] = "manual"
-            meta["ci_geocode_pending"] = False
-        else:
-            meta.pop("coordinate_source", None)
-            meta["ci_geocode_pending"] = True
+        meta.update(metadata_update)
         bu.extra_metadata = meta
+
+    if (
+        provenance_changed
+        and not (bu.google_business_place_id or "").strip()
+        and coordinates_trusted(bu)
+    ):
+        try:
+            from app.services.ci_autobind import autobind_place_id
+
+            await autobind_place_id(db, bu)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Place ID auto-bind failed for %s: %s", bu.id, exc)
 
     if gbp_changed:
         bu.google_business_rating = None
@@ -851,6 +902,7 @@ async def get_ci_run(
             run,
             int(params.get("radius_m") or 10000),
             int(params.get("top_n") or 5),
+            bu=bu,
         )
         payload["status"] = "succeeded"
         return payload
@@ -934,7 +986,7 @@ async def ci_latest(
             "message": "No cached CI run matches this scope. Refresh from Google to create one.",
         }
 
-    return run_to_payload(run, radius_m, top_n)
+    return run_to_payload(run, radius_m, top_n, bu=bu)
 
 
 @router.post("/{bu_id}/competitors/rescope-market")

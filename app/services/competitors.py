@@ -11,6 +11,15 @@ import httpx
 
 from app.core.config import settings
 from app.services.ci_errors import CIError, CIErrorCode
+from app.services.ci_stats import (
+    build_advantage_matrix,
+    clean_count,
+    clean_rating,
+    client_social_count,
+    compute_market_stats,
+    letter_grade,
+    resolve_client_rating,
+)
 from app.services.semantic_nlp import analyze_review_corpus
 
 logger = logging.getLogger("mugogo.competitors")
@@ -284,41 +293,27 @@ def build_google_places_query(business_unit: Any, payload_query: Optional[str] =
     return search_phrase
 
 
-def _letter_grade(score: int) -> str:
-    if score >= 90:
-        return "A"
-    if score >= 80:
-        return "B"
-    if score >= 70:
-        return "C"
-    if score >= 60:
-        return "D"
-    return "F"
-
-
-def _market_rank(client_rating: float, rival_ratings: List[float]) -> int:
-    all_ratings = sorted(rival_ratings + [client_rating], reverse=True)
-    return sum(1 for r in all_ratings if r > client_rating) + 1
-
-
 def build_competitive_intelligence_payload(
     business_unit: Any,
     raw_places: List[Dict[str, Any]],
     radius_meters: float,
     limit: int,
     llm_swot: Optional[Dict[str, List[str]]] = None,
+    client_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a complete, deterministic competitive intelligence payload.
 
-    Never returns None/NaN for the core metrics — falls back to deterministic
-    defaults when data is sparse or the client's own place can't be matched.
+    The client rating is resolved live -> stored -> missing and is never
+    coerced to ``0.0``. Unrated competitors are excluded from the market
+    average and the rank.
     """
-    # 1. Resolve Client Rating (fallback to stored BU rating if place match isn't in results)
-    client_rating = float(
-        getattr(business_unit, "google_rating", None)
-        or getattr(business_unit, "google_business_rating", None)
-        or 0.0
-    )
+    # 1. Resolve the client rating (live -> stored -> missing).
+    if client_info is None:
+        client_info = resolve_client_rating(business_unit)
+    client_rating = client_info.get("rating")
+    client_review_count = client_info.get("review_count")
+    client_rating_source = client_info.get("source", "missing")
+    client_socials = client_social_count(business_unit)
     client_place_id = (
         getattr(business_unit, "google_place_id", None)
         or getattr(business_unit, "google_business_place_id", None)
@@ -326,25 +321,24 @@ def build_competitive_intelligence_payload(
 
     competitors: List[Dict[str, Any]] = []
     negative_reviews_pool: List[Dict[str, Any]] = []
-    ratings: List[float] = []
 
     for place in raw_places:
         pid = place.get("id")
-        rating = float(place.get("rating") or 0.0)
-        review_count = int(place.get("userRatingCount") or 0)
+        rating = clean_rating(place.get("rating"))
+        review_count = clean_count(place.get("userRatingCount"))
         name = (place.get("displayName") or {}).get("text", "Unknown Competitor")
 
-        # If the client's own business appears in Places results, sync its live rating and skip as rival
+        # If the client's own business appears in Places results, sync its live
+        # rating and skip it as a rival.
         if client_place_id and pid == client_place_id:
-            if rating > 0:
+            if rating is not None:
                 client_rating = rating
+                client_review_count = review_count
+                client_rating_source = "live"
             continue
 
         if len(competitors) >= limit:
             continue
-
-        if rating > 0:
-            ratings.append(rating)
 
         # Extract negative/neutral reviews (<= 3 stars) for NLP pitch wedges
         low_rated: List[Dict[str, Any]] = []
@@ -381,25 +375,34 @@ def build_competitive_intelligence_payload(
             }
         )
 
-    # 2. Deterministic Metric Calculations (Never return None/NaN)
-    market_avg_rating = round(sum(ratings) / len(ratings), 2) if ratings else 0.0
-    sentiment_delta = round(client_rating - market_avg_rating, 2) if client_rating > 0 else 0.0
-
-    base_score = (client_rating / 5.0) * 70.0 if client_rating > 0 else 40.0
-    delta_bonus = max(-20.0, min(30.0, sentiment_delta * 15.0))
-    pillar_grade = int(round(max(0.0, min(100.0, base_score + delta_bonus))))
+    # 2. One definition for every rating-derived metric.
+    stats = compute_market_stats(
+        client_rating, client_review_count, competitors, client_socials
+    )
+    market_avg_rating = stats["market_avg_rating"]
+    sentiment_delta = stats["sentiment_delta"]
+    pillar_grade = stats["pillar_grade"]
 
     # 3. Ensure Advantages & Vulnerabilities always populate
     advantages = (llm_swot or {}).get("competitor_advantages") or []
     vulnerabilities = (llm_swot or {}).get("market_vulnerabilities") or []
 
     if not advantages:
-        if competitors:
-            top_rival = max(competitors, key=lambda x: (x["rating"], x["reviews_count"]))
+        rated = [c for c in competitors if c["rating"] is not None]
+        if rated:
+            top_rival = max(
+                rated, key=lambda x: (x["rating"], x["reviews_count"] or 0)
+            )
             advantages = [
-                f"{top_rival['name']} leads local volume with {top_rival['reviews_count']} reviews ({top_rival['rating']}★).",
-                f"Average competitor rating across {len(competitors)} local rivals sits at {market_avg_rating}★.",
+                f"{top_rival['name']} leads local volume with "
+                f"{top_rival['reviews_count'] or 0} reviews ({top_rival['rating']}★)."
             ]
+            if market_avg_rating is not None:
+                advantages.append(
+                    f"Average competitor rating across "
+                    f"{stats['market_rated_count']} rated local rivals sits at "
+                    f"{market_avg_rating}★."
+                )
         else:
             advantages = [
                 "No direct rivals detected in scope — prime opportunity to dominate local search unchallenged.",
@@ -427,51 +430,19 @@ def build_competitive_intelligence_payload(
         },
         "pillar_grade": pillar_grade,
         "client_rating": client_rating,
+        "client_rating_source": client_rating_source,
+        "client_review_count": client_review_count,
+        "client_socials": client_socials,
         "market_avg_rating": market_avg_rating,
+        "market_rated_count": stats["market_rated_count"],
         "sentiment_delta": sentiment_delta,
+        "advantage_matrix": stats["advantage_matrix"],
         "competitor_advantages": advantages,
         "market_vulnerabilities": vulnerabilities,
         "competitors": competitors,
         "negative_reviews_pool": negative_reviews_pool,
     }
 
-
-def build_advantage_matrix(client_bu: Any, competitors: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Structured advantage matrix comparing client vs. market."""
-    if not competitors:
-        return []
-
-    avg_rating = sum(c.get("rating", 0) or 0 for c in competitors) / len(competitors)
-    avg_reviews = sum(c.get("reviews_count", 0) or 0 for c in competitors) / len(competitors)
-    client_rating = float(getattr(client_bu, "google_business_rating", None) or getattr(client_bu, "google_rating", None) or 0.0)
-    client_reviews = int(getattr(client_bu, "google_business_review_count", None) or getattr(client_bu, "google_review_count", None) or 0)
-
-    social_active_rivals = sum(1 for c in competitors if len(c.get("social_links", {}) or {}) >= 2)
-    client_socials = len([v for v in (getattr(client_bu, "social_profiles", None) or {}).values() if v]) if isinstance(getattr(client_bu, "social_profiles", None), dict) else 0
-
-    return [
-        {
-            "dimension": "Reputation & Rating",
-            "client_value": f"{client_rating:.1f} ★",
-            "market_benchmark": f"{avg_rating:.1f} ★",
-            "status": "leading" if client_rating >= avg_rating else "trailing",
-            "pitch_wedge": "Leverage higher star rating in ad copy" if client_rating >= avg_rating else "Launch automated post-service review campaign",
-        },
-        {
-            "dimension": "Review Volume & Velocity",
-            "client_value": f"{client_reviews} reviews",
-            "market_benchmark": f"{int(avg_reviews)} avg reviews",
-            "status": "leading" if client_reviews >= avg_reviews else "trailing",
-            "pitch_wedge": "Dominate local pack social proof" if client_reviews >= avg_reviews else f"Close {max(int(avg_reviews - client_reviews), 10)}-review gap via SMS/WhatsApp follow-ups",
-        },
-        {
-            "dimension": "Omnichannel Social Presence",
-            "client_value": f"{client_socials}/5 channels",
-            "market_benchmark": f"{social_active_rivals}/{len(competitors)} rivals active",
-            "status": "leading" if client_socials >= 2 else "trailing",
-            "pitch_wedge": "Cross-promote GBP posts to social channels" if client_socials >= 2 else "Claim and link Instagram/Facebook profiles to boost brand entity signals",
-        },
-    ]
 
 
 async def _ci_core(
@@ -543,6 +514,27 @@ async def _ci_core(
         for p in competitors:
             p.setdefault("social_links", {})
 
+    # Resolve the client rating in the same order the UI relies on:
+    # live Place Details (when a place id is bound) -> stored BU fields -> null.
+    live_details = None
+    place_id = getattr(bu, "google_business_place_id", None)
+    if place_id:
+        try:
+            from app.services.places import fetch_google_place_details
+
+            live_details = await fetch_google_place_details(place_id=place_id)
+        except Exception as exc:  # pragma: no cover - network failures are typed elsewhere
+            logger.warning("Live Place Details lookup failed for %s: %s", place_id, exc)
+            live_details = None
+    client_info = resolve_client_rating(bu, live_details)
+    # Keep the stored fields fresh when a live lookup succeeds so the header and
+    # the next cached read agree. The caller commits this session.
+    if live_details and clean_rating(live_details.get("rating")) is not None:
+        bu.google_business_rating = clean_rating(live_details.get("rating"))
+        bu.google_business_review_count = clean_count(
+            live_details.get("review_count")
+        )
+
     # Build deterministic competitive intelligence payload (never None/NaN core metrics)
     llm_swot = None  # Phase 2: wire LLM pass here
 
@@ -552,10 +544,8 @@ async def _ci_core(
         radius_meters=radius,
         limit=limit,
         llm_swot=llm_swot,
+        client_info=client_info,
     )
-
-    # Attach structured advantage matrix
-    payload["advantage_matrix"] = build_advantage_matrix(bu, payload.get("competitors", []))
 
     # Track per-stage status for the frontend stage chips
     stages = {
@@ -634,10 +624,11 @@ async def _ci_core(
     payload["pillar_summary"] = {
         "pillar_name": "Competitive & Semantic Intelligence",
         "score": payload["pillar_grade"],
-        "grade": _letter_grade(payload["pillar_grade"]),
+        "grade": letter_grade(payload["pillar_grade"]),
         "weight": 0.15,
-        "market_rank": _market_rank(payload["client_rating"], [c.get("rating", 0) for c in payload["competitors"]]),
-        "total_evaluated": len(payload["competitors"]) + 1,
+        "market_rank": stats["market_rank"],
+        "total_evaluated": stats["total_evaluated"],
+        "market_rated_count": stats["market_rated_count"],
         "pitch_bullets": [],
     }
     payload["semantic_intelligence"] = {

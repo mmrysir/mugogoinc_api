@@ -123,3 +123,63 @@ def coordinates_trusted(bu: Any) -> bool:
     if lat is None or lng is None:
         return False
     return classify_coordinate_source(bu) in TRUSTED_SOURCES
+
+
+def coordinate_provenance_update(
+    bu: Any, updates: dict, confirm: bool = False
+) -> Optional[dict]:
+    """Return the metadata changes a profile save should apply, or ``None``.
+
+    Provenance is promoted to ``manual`` only when the submitted coordinates
+    actually change or the caller explicitly confirms them (the
+    "I verified these coordinates on Google Maps" checkbox). Re-saving the
+    pre-filled provisional values must not turn a city geocode into a trusted
+    anchor.
+    """
+    submitted = "latitude" in updates or "longitude" in updates
+    if not submitted and not confirm:
+        return None
+
+    old_lat = getattr(bu, "latitude", None)
+    old_lng = getattr(bu, "longitude", None)
+    new_lat = updates.get("latitude", old_lat)
+    new_lng = updates.get("longitude", old_lng)
+
+    if new_lat is None or new_lng is None:
+        return {"coordinate_source": None, "ci_geocode_pending": True}
+
+    try:
+        changed = (
+            old_lat is None
+            or old_lng is None
+            or float(new_lat) != float(old_lat)
+            or float(new_lng) != float(old_lng)
+        )
+    except (TypeError, ValueError):
+        changed = True
+
+    if changed or confirm:
+        return {"coordinate_source": "manual", "ci_geocode_pending": False}
+    return None
+
+
+def apply_coordinate_provenance(
+    bu: Any, updates: dict, confirm: bool = False
+) -> bool:
+    """Apply :func:`coordinate_provenance_update` to ``bu.extra_metadata``.
+
+    The JSON dict is reassigned so SQLAlchemy marks the column dirty. Returns
+    True when metadata was changed.
+    """
+    changes = coordinate_provenance_update(bu, updates, confirm)
+    if changes is None:
+        return False
+    meta = dict(getattr(bu, "extra_metadata", None) or {})
+    source = changes.pop("coordinate_source", None)
+    if source is None:
+        meta.pop("coordinate_source", None)
+    else:
+        meta["coordinate_source"] = source
+    meta.update(changes)
+    bu.extra_metadata = meta
+    return True

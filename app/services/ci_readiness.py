@@ -121,4 +121,9 @@ def check_readiness(bu: Any) -> Tuple[List[str], List[str]]:
     if not getattr(bu, "city", None):
         warnings.append("city")
 
+    # Non-blocking: CI can discover rivals without the client's own Place ID,
+    # but it cannot resolve a live client rating or benchmark reputation.
+    if not (getattr(bu, "google_business_place_id", None) or "").strip():
+        warnings.append("place_id_missing")
+
     return blockers, warnings
