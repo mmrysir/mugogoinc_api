@@ -6,8 +6,11 @@ from app.models.post import BlogPost, PostStatus
 from app.models.tenant_channels import AgentOrgAssignment, ClientMarketingChannel
 from app.models.invitation import Invitation, InvitationStatus, InvitationRole
 from app.models.audit import AuditLead
+from app.models.ci import CIRun, CICompetitor
 
 __all__ = [
+    "CIRun",
+    "CICompetitor",
     "Organization",
     "OrgStatus",
     "BusinessUnit",

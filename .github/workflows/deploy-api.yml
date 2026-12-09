@@ -115,6 +115,16 @@ jobs:
             echo "--> Verifying database schema"
             PYTHONPATH=. python scripts/verify_schema.py
 
+            # ── 3b. One-off Step 0b backfills (idempotent) ────────────────
+            echo "--> [Step 0b] Backfilling country_code"
+            PYTHONPATH=. python scripts/backfill_country_code.py --apply || true
+            echo "--> [Step 0b] Backfilling coordinates"
+            PYTHONPATH=. python scripts/backfill_coordinates.py --apply || true
+            echo "--> [Step 0b] CI dry run"
+            PYTHONPATH=. python scripts/ci_dry_run.py || true
+            echo "--> [Step 0b] CI migration dry run"
+            PYTHONPATH=. python scripts/backfill_ci_snapshots.py || true
+
             # ── Start or restart under PM2 ────────────────────────────────
             # Pin the worker count to 2. ecosystem.config.js is the source of
             # truth, but enforce it here too so a future push cannot silently

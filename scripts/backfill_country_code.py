@@ -1,11 +1,15 @@
 """One-off backfill: derive and persist country_code for Business Units.
 
+Derivation order is **city -> phone prefix**. ``target_country`` is Google Ads
+geo-targeting (e.g. 2404 = Kenya), NOT the business location, so it is never
+read. City wins on conflict; every conflict is printed.
+
 Run on the server (or locally with a valid .env):
 
     PYTHONPATH=. python scripts/backfill_country_code.py [--apply]
 
-Without --apply it is a dry run: it prints the derivation and any BUs that
-cannot be resolved, but writes nothing.
+Without --apply it is a dry run: it prints the before/after derivation and any
+BUs that cannot be resolved, but writes nothing.
 """
 
 from __future__ import annotations
@@ -17,51 +21,54 @@ from sqlalchemy import select
 
 from app.core.database import AsyncSessionLocal
 from app.models.business_unit import BusinessUnit
-from app.services.ci_readiness import derive_country_code
+from app.services.ci_readiness import country_derivation_detail
 
 
 async def main(apply: bool) -> None:
     async with AsyncSessionLocal() as db:
-        result = await db.execute(select(BusinessUnit))
+        result = await db.execute(select(BusinessUnit).order_by(BusinessUnit.name))
         bus = list(result.scalars().all())
 
-    resolved: list[tuple] = []
-    unresolved: list[tuple] = []
-    already_set: int = 0
+        rows: list[tuple] = []
+        conflicts: list[str] = []
+        unresolved: list[tuple] = []
 
-    for bu in bus:
-        if bu.country_code:
-            already_set += 1
-            continue
-        code = derive_country_code(bu)
-        if code:
-            resolved.append((bu.name, code, bu.target_country, bu.owner_whatsapp_number, bu.city))
-            if apply:
+        for bu in bus:
+            before = bu.country_code
+            code, source, conflict = country_derivation_detail(bu)
+            if conflict:
+                conflicts.append(f"{bu.name}: {conflict}")
+            if not code:
+                unresolved.append((bu.name, bu.city, bu.owner_whatsapp_number, bu.phone))
+                rows.append((bu.name, before, None, None))
+                continue
+            rows.append((bu.name, before, code, source))
+            if apply and bu.country_code != code:
                 bu.country_code = code
-        else:
-            unresolved.append((bu.name, bu.target_country, bu.owner_whatsapp_number, bu.city))
 
-    if apply:
-        async with AsyncSessionLocal() as db:
-            # re-select and apply (avoid stale instances)
-            result = await db.execute(select(BusinessUnit))
-            for bu in result.scalars().all():
-                if not bu.country_code:
-                    code = derive_country_code(bu)
-                    if code:
-                        bu.country_code = code
+        if apply:
             await db.commit()
 
     print(f"\n== Backfill country_code ({'APPLIED' if apply else 'DRY RUN'}) ==")
-    print(f"Already set: {already_set}")
-    print(f"Resolvable ({len(resolved)}):")
-    for name, code, tc, phone, city in resolved:
-        print(f"  - {name!r}: {code}  (target_country={tc!r}, phone={phone!r}, city={city!r})")
-    print(f"Unresolvable ({len(unresolved)}):")
-    for name, tc, phone, city in unresolved:
-        print(f"  - {name!r}: target_country={tc!r}, phone={phone!r}, city={city!r}")
+    print(f"BUs scanned: {len(rows)}")
+    print("\nBefore -> After:")
+    for name, before, after, source in rows:
+        arrow = f"{before or '∅'} -> {after or '∅'}"
+        suffix = f"  (source={source})" if source else ""
+        print(f"  - {name!r}: {arrow}{suffix}")
+
+    print(f"\nConflicts (city wins), {len(conflicts)}:")
+    for c in conflicts:
+        print(f"  - {c}")
+    if not conflicts:
+        print("  (none)")
+
+    print(f"\nUnresolved, {len(unresolved)}:")
+    for name, city, wa, phone in unresolved:
+        print(f"  - {name!r}: city={city!r}, whatsapp={wa!r}, phone={phone!r}")
+    if not unresolved:
+        print("  (none)")
 
 
 if __name__ == "__main__":
-    apply = "--apply" in sys.argv
-    asyncio.run(main(apply))
+    asyncio.run(main("--apply" in sys.argv))

@@ -20,6 +20,7 @@ class CIRun(Base):
     stages: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     error_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     places_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    snapshot: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 

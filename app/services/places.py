@@ -66,15 +66,56 @@ def extract_query_from_maps_url(url: str) -> Optional[str]:
 
 
 def extract_coords_from_maps_url(url: str) -> Optional[tuple[float, float]]:
-    """Extract (latitude, longitude) from a Google Maps URL's @lat,lng segment."""
+    """Extract (latitude, longitude) from a Google Maps URL.
+
+    Handles the ``@lat,lng`` segment and the ``!3d<lat>!4d<lng>`` parameter pair.
+    """
     if not url:
         return None
+    # @lat,lng
     match = re.search(r"@(-?\d+\.\d+),(-?\d+\.\d+)", url)
     if match:
         try:
             return float(match.group(1)), float(match.group(2))
         except ValueError:
-            return None
+            pass
+    # !3d<lat>!4d<lng>
+    match = re.search(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)", url)
+    if match:
+        try:
+            return float(match.group(1)), float(match.group(2))
+        except ValueError:
+            pass
+    return None
+
+
+async def resolve_map_short_link(url: str) -> Optional[str]:
+    """Resolve a Google Maps short link via plain HTTP redirect (no Places API)."""
+    if not url or ("goo.gl" not in url and "maps.app.goo.gl" not in url):
+        return url
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+            resp = await client.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; MugogoCI/1.0)"},
+            )
+            return str(resp.url)
+    except Exception as e:
+        logger.warning("[PLACES_API] short-link resolve failed for %s: %s", url, e)
+        return None
+
+
+async def extract_coords_from_map_url_or_redirect(url: Optional[str]) -> Optional[tuple[float, float]]:
+    """Extract coordinates from a Maps URL, resolving short links via HTTP redirect."""
+    if not url:
+        return None
+    coords = extract_coords_from_maps_url(url)
+    if coords:
+        return coords
+    if "goo.gl" in url or "maps.app.goo.gl" in url:
+        final = await resolve_map_short_link(url)
+        if final and final != url:
+            return extract_coords_from_maps_url(final)
     return None
 
 

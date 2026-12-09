@@ -47,6 +47,8 @@ class BusinessUnitUpdate(BaseModel):
     primary_type: Optional[str] = Field(None, max_length=64)
     ci_keyword: Optional[str] = Field(None, max_length=255)
     country_code: Optional[str] = Field(None, max_length=2)
+    latitude: Optional[float] = Field(None, ge=-90, le=90)
+    longitude: Optional[float] = Field(None, ge=-180, le=180)
     metadata: Optional[Dict[str, Any]] = None
     phone: Optional[str] = Field(None, max_length=50)
     # GSC OAuth fields (write-only; tokens are never returned in responses)
@@ -73,6 +75,8 @@ class BusinessUnitResponse(BaseModel):
     primary_type: Optional[str] = None
     ci_keyword: Optional[str] = None
     country_code: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     metadata: Optional[Dict[str, Any]] = None
     phone: Optional[str] = None
     social_media_links: Optional[str] = None
@@ -131,6 +135,8 @@ class BusinessUnitResponse(BaseModel):
                 "primary_type": getattr(data, "primary_type", None),
                 "ci_keyword": getattr(data, "ci_keyword", None),
                 "country_code": getattr(data, "country_code", None),
+                "latitude": getattr(data, "latitude", None),
+                "longitude": getattr(data, "longitude", None),
                 "metadata": getattr(data, "extra_metadata", None),
                 "phone": getattr(data, "phone", None),
                 "social_media_links": getattr(data, "social_media_links", None),

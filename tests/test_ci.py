@@ -186,3 +186,232 @@ def test_llm_unavailable_is_ci_error():
     err = LLMUnavailable("no key")
     assert isinstance(err, CIError)
     assert err.code == CIErrorCode.LLM_UNAVAILABLE
+
+
+# ── Slice B: persistence / cache helpers (no DB, no quota) ────────────────────
+
+
+def test_sanitize_snapshot_strips_raw_reviews():
+    from app.services.ci_store import sanitize_snapshot
+
+    snapshot = {
+        "negative_reviews_pool": [{"text": "raw review"}],
+        "pain_points": ["raw excerpt"],
+        "competitors": [
+            {
+                "place_id": "p1",
+                "name": "Rival",
+                "lat": -5.72,
+                "lng": 39.30,
+                "low_rated_reviews": [{"text": "raw review"}],
+            }
+        ],
+        "ci_analysis": {"themes": ["slow service"]},
+    }
+    clean = sanitize_snapshot(snapshot)
+
+    assert "negative_reviews_pool" not in clean
+    assert "pain_points" not in clean
+    assert clean["competitors"][0]["place_id"] == "p1"
+    assert clean["competitors"][0]["lat"] == -5.72
+    assert "low_rated_reviews" not in clean["competitors"][0]
+    assert clean["ci_analysis"]["themes"] == ["slow service"]
+    # The caller's in-memory snapshot is not mutated.
+    assert "negative_reviews_pool" in snapshot
+
+
+def test_build_run_params_rounds_anchor_and_normalizes_type():
+    from app.services.ci_store import build_run_params
+
+    bu = make_bu(
+        latitude=-5.7228729,
+        longitude=39.3042925,
+        primary_type=None,
+        google_category="Day Spa",
+        industry=None,
+        ci_keyword=None,
+    )
+    params = build_run_params(bu, 40000, 5, source="cached")
+
+    assert params["anchor_lat"] == -5.723
+    assert params["anchor_lng"] == 39.304
+    assert params["radius_m"] == 40000
+    assert params["top_n"] == 5
+    assert params["primary_type"] == "spa"
+    assert params["source"] == "cached"
+
+
+def test_run_matches_cache_radius_and_key():
+    from app.services.ci_store import run_matches_cache
+
+    requested = {
+        "primary_type": "spa",
+        "ci_keyword": None,
+        "anchor_lat": -5.723,
+        "anchor_lng": 39.304,
+        "radius_m": 10000,
+        "top_n": 5,
+    }
+    assert run_matches_cache({**requested, "radius_m": 40000}, requested)
+    assert not run_matches_cache({**requested, "radius_m": 5000}, requested)
+    assert not run_matches_cache({**requested, "primary_type": "restaurant"}, requested)
+    assert not run_matches_cache({**requested, "anchor_lat": -5.700}, requested)
+
+
+def test_select_best_run_prefers_enough_top_n():
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.ci_store import select_best_run
+
+    now = datetime.now(timezone.utc)
+    requested = {
+        "primary_type": "spa",
+        "ci_keyword": None,
+        "anchor_lat": -5.723,
+        "anchor_lng": 39.304,
+        "radius_m": 10000,
+        "top_n": 10,
+    }
+    newer_but_shallow = SimpleNamespace(
+        id="newer-shallow",
+        params={**requested, "radius_m": 40000, "top_n": 5},
+        created_at=now,
+    )
+    older_but_deep = SimpleNamespace(
+        id="older-deep",
+        params={**requested, "radius_m": 20000, "top_n": 20},
+        created_at=now - timedelta(hours=1),
+    )
+    best = select_best_run([newer_but_shallow, older_but_deep], requested)
+    assert best is not None and best.id == "older-deep"
+
+
+def test_filter_and_slice_respects_radius_and_top_n():
+    from app.services.ci_store import filter_and_slice
+
+    snapshot = {
+        "competitors": [
+            {"name": "A", "distance_m": 5000},
+            {"name": "B", "distance_m": 12000},
+            {"name": "C", "distance_m": 1000},
+        ]
+    }
+    rows = filter_and_slice(snapshot, radius_m=10000, top_n=2)
+    assert [r["name"] for r in rows] == ["C", "A"]
+
+
+def test_run_to_payload_marks_stale_but_not_needing_refresh():
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.ci_store import run_to_payload
+
+    old = datetime.now(timezone.utc) - timedelta(days=13)
+    run = SimpleNamespace(
+        id="run-1",
+        snapshot={
+            "competitors": [{"name": "A", "distance_m": 1000}],
+            "analysis_source": "heuristic",
+        },
+        params={
+            "radius_m": 40000,
+            "top_n": 5,
+            "source": "cached",
+            "primary_type": "spa",
+            "ci_keyword": None,
+            "anchor_lat": -5.723,
+            "anchor_lng": 39.304,
+        },
+        created_at=old,
+        stages={"anchor": "ok"},
+    )
+    payload = run_to_payload(run, requested_radius_m=10000, requested_top_n=3)
+
+    assert payload["stale"] is True
+    assert payload["stale_reason"]
+    assert payload["needs_refresh"] is False
+    assert payload["fetched_radius_m"] == 40000
+    assert payload["source"] == "cached"
+    assert len(payload["data"]) == 1
+
+
+def test_run_to_payload_needs_refresh_when_top_n_exceeds_fetch():
+    from datetime import datetime, timezone
+
+    from app.services.ci_store import run_to_payload
+
+    run = SimpleNamespace(
+        id="run-2",
+        snapshot={"competitors": [{"name": "A", "distance_m": 1000}]},
+        params={"radius_m": 10000, "top_n": 5, "source": "google"},
+        created_at=datetime.now(timezone.utc),
+        stages={},
+    )
+    payload = run_to_payload(run, requested_radius_m=10000, requested_top_n=10)
+    assert payload["needs_refresh"] is True
+
+
+class _FakeSession:
+    def __init__(self):
+        self.added = []
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    async def flush(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_finish_failure_marks_run_failed():
+    from app.models.ci import CIRun
+    from app.services.ci_store import finish_failure
+
+    db = _FakeSession()
+    run = CIRun(business_unit_id="bu-1", params={}, status="running", stages={}, places_calls=0)
+    await finish_failure(db, run, CIErrorCode.QUOTA_EXCEEDED.value)
+
+    assert run.status == "failed"
+    assert run.error_code == "quota_exceeded"
+    assert run.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_finish_success_sanitizes_and_persists_competitors():
+    from app.models.ci import CICompetitor, CIRun
+    from app.services.ci_store import finish_success
+
+    db = _FakeSession()
+    run = CIRun(
+        id="run-1",
+        business_unit_id="bu-1",
+        params={"anchor_lat": -5.723, "anchor_lng": 39.304},
+        status="running",
+        stages={},
+        places_calls=0,
+    )
+    snapshot = {
+        "stages": {"anchor": "ok"},
+        "analysis_source": "ai",
+        "negative_reviews_pool": [{"text": "raw review"}],
+        "competitors": [
+            {
+                "place_id": "p1",
+                "name": "Rival",
+                "latitude": -5.72,
+                "longitude": 39.30,
+                "rating": 4.5,
+                "reviews_count": 10,
+                "low_rated_reviews": [{"text": "raw review"}],
+            }
+        ],
+    }
+    await finish_success(db, run, snapshot, places_calls=1)
+
+    assert run.status == "succeeded"
+    assert run.places_calls == 1
+    assert "negative_reviews_pool" not in run.snapshot
+    assert "low_rated_reviews" not in run.snapshot["competitors"][0]
+    persisted = [obj for obj in db.added if isinstance(obj, CICompetitor)]
+    assert len(persisted) == 1
+    assert persisted[0].place_id == "p1"
+    assert persisted[0].distance_m is not None

@@ -260,7 +260,8 @@ def build_google_places_query(business_unit: Any, payload_query: Optional[str] =
 
     # 3. Normalize category/industry/name into a Google-friendly search phrase
     raw_cat = (
-        getattr(business_unit, "google_category", None)
+        getattr(business_unit, "primary_type", None)
+        or getattr(business_unit, "google_category", None)
         or getattr(business_unit, "industry", None)
         or getattr(business_unit, "category", None)
         or getattr(business_unit, "name", "local business")
@@ -485,60 +486,21 @@ async def _ci_core(
     """
     import json as _json
 
-    # Resolve lat/lng
+    # Coordinates are a hard requirement (enforced by the readiness gate).
+    # We never geocode a city name or call Places as a silent fallback here.
     lat = getattr(bu, "latitude", None)
     lng = getattr(bu, "longitude", None)
     if lat is None or lng is None:
-        # Try to get from place details
-        from app.services.places import fetch_google_place_details
-
-        place_data = await fetch_google_place_details(
-            place_id=getattr(bu, "google_business_place_id", None),
-            maps_url=getattr(bu, "google_business_map_url", None),
+        raise CIError(
+            CIErrorCode.NOT_READY,
+            "Missing coordinates. Set latitude/longitude (or a Maps URL with @lat,lng) on the Business Unit.",
         )
-        if place_data and place_data.get("map_url"):
-            # We don't have lat/lng from place details in the normalized shape;
-            # fall back to text search with city
-            pass
 
     radius = radius_meters if radius_meters is not None else (getattr(bu, "search_radius_meters", 10000) or 10000)
     limit = limit if limit is not None else (getattr(bu, "competitor_limit", 5) or 5)
-    industry = getattr(bu, "industry", "business") or "business"
     city = getattr(bu, "city", "") or ""
 
-    # If no lat/lng, use text search fallback (existing competitors.py logic)
-    # Try to resolve lat/lng from place details if not stored
-    if lat is None or lng is None:
-        place_id = getattr(bu, "google_business_place_id", None)
-        if place_id:
-            try:
-                from app.services.places import fetch_google_place_details
-
-                pd = await fetch_google_place_details(place_id=place_id)
-                if pd:
-                    lat = pd.get("latitude")
-                    lng = pd.get("longitude")
-                    if lat is not None:
-                        bu.latitude = lat
-                    if lng is not None:
-                        bu.longitude = lng
-            except Exception:
-                pass
-
     normalized_query = build_google_places_query(bu, search_query)
-
-    # Geocode city anchor if coordinates are missing
-    if lat is None or lng is None:
-        city_for_geo = city or getattr(bu, "city", None)
-        if city_for_geo:
-            try:
-                from app.services.places import geocode_city_anchor
-                coords = await geocode_city_anchor(city_for_geo)
-                if coords:
-                    lat, lng = coords
-                    bu.latitude, bu.longitude = coords
-            except Exception:
-                pass
 
     from app.core.config import settings as _settings
     api_key = _settings.google_places_api_key or _settings.google_cloud_api_key or ""
@@ -547,19 +509,6 @@ async def _ci_core(
             CIErrorCode.API_ERROR,
             "Google Places API key is not configured (set GOOGLE_PLACES_API_KEY or GOOGLE_CLOUD_API_KEY).",
         )
-
-    # Geocode if missing
-    if lat is None or lng is None:
-        city_for_geo = city or getattr(bu, "city", None)
-        if city_for_geo:
-            try:
-                from app.services.places import geocode_city_anchor
-                coords = await geocode_city_anchor(city_for_geo)
-                if coords:
-                    lat, lng = coords
-                    bu.latitude, bu.longitude = coords
-            except Exception:
-                pass
 
     primary_type = normalize_place_type(getattr(bu, "primary_type", None) or getattr(bu, "google_category", None) or getattr(bu, "industry", None))
     ci_keyword = getattr(bu, "ci_keyword", None) or (search_query if search_query else None)
