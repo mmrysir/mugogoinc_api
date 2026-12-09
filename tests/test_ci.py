@@ -327,10 +327,42 @@ def test_run_matches_cache_radius_and_key():
         "radius_m": 10000,
         "top_n": 5,
     }
+    # Radius is a coverage dimension, not part of the identity key: a narrower
+    # run still matches so /ci/latest can serve it with needs_refresh=True.
     assert run_matches_cache({**requested, "radius_m": 40000}, requested)
-    assert not run_matches_cache({**requested, "radius_m": 5000}, requested)
+    assert run_matches_cache({**requested, "radius_m": 5000}, requested)
+    # Identity mismatches never match.
     assert not run_matches_cache({**requested, "primary_type": "restaurant"}, requested)
     assert not run_matches_cache({**requested, "anchor_lat": -5.700}, requested)
+    assert not run_matches_cache({**requested, "ci_keyword": "spa"}, requested)
+
+
+def test_select_best_run_prefers_radius_coverage():
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.ci_store import select_best_run
+
+    now = datetime.now(timezone.utc)
+    requested = {
+        "primary_type": "spa",
+        "ci_keyword": None,
+        "anchor_lat": -5.723,
+        "anchor_lng": 39.304,
+        "radius_m": 50000,
+        "top_n": 5,
+    }
+    narrower_newer = SimpleNamespace(
+        id="narrower",
+        params={**requested, "radius_m": 40000, "top_n": 5},
+        created_at=now,
+    )
+    wider_older = SimpleNamespace(
+        id="wider",
+        params={**requested, "radius_m": 50000, "top_n": 5},
+        created_at=now - timedelta(hours=1),
+    )
+    best = select_best_run([narrower_newer, wider_older], requested)
+    assert best is not None and best.id == "wider"
 
 
 def test_select_best_run_prefers_enough_top_n():
@@ -406,6 +438,25 @@ def test_run_to_payload_marks_stale_but_not_needing_refresh():
     assert payload["needs_refresh"] is False
     assert payload["fetched_radius_m"] == 40000
     assert payload["source"] == "cached"
+    assert len(payload["data"]) == 1
+
+
+def test_run_to_payload_serves_narrower_run_with_needs_refresh():
+    from datetime import datetime, timezone
+
+    from app.services.ci_store import run_to_payload
+
+    run = SimpleNamespace(
+        id="run-3",
+        snapshot={"competitors": [{"name": "A", "distance_m": 5000}]},
+        params={"radius_m": 40000, "top_n": 5, "source": "google"},
+        created_at=datetime.now(timezone.utc),
+        stages={},
+    )
+    payload = run_to_payload(run, requested_radius_m=50000, requested_top_n=5)
+    # A narrower run is still served; the UI is told a wider refresh is needed.
+    assert payload["fetched_radius_m"] == 40000
+    assert payload["needs_refresh"] is True
     assert len(payload["data"]) == 1
 
 

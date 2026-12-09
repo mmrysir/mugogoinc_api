@@ -93,7 +93,14 @@ def _round_coord(value: Any) -> Optional[float]:
 
 
 def run_matches_cache(cached: dict, requested: dict) -> bool:
-    """Return True when a cached run's key matches and its radius is wide enough."""
+    """Return True when a cached run's *key* matches.
+
+    The key is ``(primary_type, ci_keyword, anchor rounded to 3dp)``. Radius and
+    Top-N are **coverage** dimensions, not identity: a narrower run still
+    matches so ``/ci/latest`` can serve it with ``needs_refresh=True`` instead
+    of returning no data. ``select_best_run`` prefers runs that cover the
+    request, and ``run_to_payload`` flags when a refresh is required.
+    """
     if (cached.get("primary_type") or None) != (requested.get("primary_type") or None):
         return False
     if (cached.get("ci_keyword") or None) != (requested.get("ci_keyword") or None):
@@ -102,25 +109,31 @@ def run_matches_cache(cached: dict, requested: dict) -> bool:
         return False
     if _round_coord(cached.get("anchor_lng")) != _round_coord(requested.get("anchor_lng")):
         return False
-    if int(cached.get("radius_m") or 0) < int(requested.get("radius_m") or 0):
-        return False
     return True
 
 
 def select_best_run(runs: Iterable[CIRun], requested: dict) -> Optional[CIRun]:
-    """Pick the newest matching run, preferring one with enough Top-N results."""
+    """Pick the best matching run.
+
+    Preference order: covers radius *and* Top-N, then covers radius, then
+    covers Top-N, then newest. A partial match is still returned so the UI can
+    show the last good snapshot and mark it as needing a refresh.
+    """
     candidates = [r for r in runs if run_matches_cache(r.params or {}, requested)]
     if not candidates:
         return None
     requested_top = int(requested.get("top_n") or 0)
+    requested_radius = int(requested.get("radius_m") or 0)
     epoch = datetime.min.replace(tzinfo=timezone.utc)
 
     def sort_key(run: CIRun):
-        enough = int((run.params or {}).get("top_n") or 0) >= requested_top
+        params = run.params or {}
+        enough_radius = int(params.get("radius_m") or 0) >= requested_radius
+        enough_top = int(params.get("top_n") or 0) >= requested_top
         created = run.created_at or epoch
         if created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
-        return (enough, created)
+        return (enough_radius and enough_top, enough_radius, enough_top, created)
 
     return max(candidates, key=sort_key)
 
