@@ -13,6 +13,8 @@ from app.services.ci_readiness import check_readiness
 
 def make_bu(**kwargs) -> SimpleNamespace:
     defaults = dict(
+        id="bu-1",
+        name="Test Spa",
         latitude=-6.1,
         longitude=39.3,
         primary_type="spa",
@@ -485,6 +487,87 @@ class _FakeSession:
 
     async def flush(self):
         return None
+
+
+class _FakeResult:
+    def __init__(self, value):
+        self._value = value
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self._value
+
+    def all(self):
+        return self._value if isinstance(self._value, list) else [self._value]
+
+
+class _FakeSessionWithRun(_FakeSession):
+    def __init__(self, run):
+        super().__init__()
+        self._run = run
+
+    async def execute(self, stmt):
+        return _FakeResult(self._run)
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_creates_new_run_with_zero_google_calls(monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.models.ci import CIRun
+    from app.services import ci_store
+
+    source = CIRun(
+        id="src-run",
+        business_unit_id="bu-1",
+        params={"radius_m": 40000, "top_n": 5, "source": "cached"},
+        status="succeeded",
+        stages={"anchor": "ok", "analyze": "ok"},
+        places_calls=0,
+        snapshot={
+            "competitors": [
+                {"place_id": "p1", "name": "Rival", "rating": 4.5, "reviews_count": 10}
+            ],
+            "analysis_source": "heuristic",
+        },
+        created_at=datetime.now(timezone.utc),
+        finished_at=datetime.now(timezone.utc),
+    )
+    db = _FakeSessionWithRun(source)
+
+    async def fake_synth(**kwargs):
+        assert kwargs["negative_reviews"] == []
+        return {
+            "competitor_advantages": ["a"],
+            "market_vulnerabilities": ["v"],
+            "suggested_blog_topics": ["t"],
+            "ci_analysis": {"advantages": [], "vulnerabilities": [], "blog_topics": ["t"]},
+        }
+
+    monkeypatch.setattr(
+        "app.services.openrouter_client.synthesize_ci_insights", fake_synth
+    )
+
+    run = await ci_store.reanalyze_latest_run(db, make_bu())
+
+    assert run is not None
+    assert run.places_calls == 0
+    assert run.params["source"] == "reanalysis"
+    assert run.params["reanalyzed_from"] == "src-run"
+    assert run.snapshot["analysis_source"] == "ai"
+    assert run.snapshot["competitor_advantages"] == ["a"]
+    assert run.snapshot["market_vulnerabilities"] == ["v"]
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_returns_none_without_a_succeeded_run():
+    from app.services import ci_store
+
+    db = _FakeSessionWithRun(None)
+    run = await ci_store.reanalyze_latest_run(db, make_bu())
+    assert run is None
 
 
 @pytest.mark.asyncio

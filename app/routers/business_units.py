@@ -841,6 +841,46 @@ async def get_ci_run(
     }
 
 
+@router.post("/{bu_id}/ci/reanalyze")
+async def reanalyze_ci(
+    bu_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Re-run analysis on the latest snapshot. **Zero Google calls.**
+
+    Use this when only the analysis/NLP pass should change (e.g. after an LLM
+    model update). It reuses the stored competitor set and never calls Places,
+    so it is safe while the Google quota is exhausted.
+    """
+    from app.services.ci_store import reanalyze_latest_run, run_to_payload
+
+    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
+    bu = result.scalar_one_or_none()
+    if not bu:
+        raise HTTPException(status_code=404, detail="Business Unit not found.")
+
+    run = await reanalyze_latest_run(db, bu)
+    if run is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": CIErrorCode.ZERO_RESULTS.value,
+                "detail": "No succeeded CI run to re-analyze. Refresh from Google first.",
+            },
+        )
+
+    await db.commit()
+    params = run.params or {}
+    payload = run_to_payload(
+        run,
+        int(params.get("radius_m") or 10000),
+        int(params.get("top_n") or 5),
+    )
+    payload["status"] = "succeeded"
+    return payload
+
+
 @router.get("/{bu_id}/ci/readiness")
 async def ci_readiness(
     bu_id: str,
