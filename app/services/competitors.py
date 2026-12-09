@@ -568,7 +568,7 @@ async def _ci_core(
     # AI synthesis via OpenRouter — overrides deterministic fallbacks
     try:
         from app.services.ci_errors import LLMUnavailable
-        from app.services.openrouter_client import synthesize_ci_insights
+        from app.services.opencode_client import synthesize_ci_insights
 
         ai_insights = await synthesize_ci_insights(
             business_context={

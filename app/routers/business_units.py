@@ -166,6 +166,15 @@ async def update_business_unit(
     import json as _json
 
     updates = body.model_dump(exclude_unset=True)
+    from app.services.ci_integrity import conflict_detail, find_gbp_conflict
+
+    if updates.get("google_business_place_id"):
+        other = await find_gbp_conflict(
+            db, updates["google_business_place_id"], exclude_bu_id=bu.id
+        )
+        if other is not None:
+            raise HTTPException(status_code=409, detail=conflict_detail(other))
+
     gbp_changed = (
         "google_business_place_id" in updates and updates["google_business_place_id"] != bu.google_business_place_id
     ) or (
@@ -227,6 +236,15 @@ async def update_business_unit_profile(
     import json as _json
 
     updates = body.model_dump(exclude_unset=True)
+    from app.services.ci_integrity import conflict_detail, find_gbp_conflict
+
+    if updates.get("google_business_place_id"):
+        other = await find_gbp_conflict(
+            db, updates["google_business_place_id"], exclude_bu_id=bu.id
+        )
+        if other is not None:
+            raise HTTPException(status_code=409, detail=conflict_detail(other))
+
     gbp_changed = (
         "google_business_place_id" in updates and updates["google_business_place_id"] != bu.google_business_place_id
     ) or (
@@ -344,6 +362,14 @@ async def confirm_google_business_profile(
     clean_place_id = payload.place_id.strip()
     if not clean_place_id:
         raise HTTPException(status_code=400, detail="A valid Place ID is required to confirm.")
+
+    # A GBP identifies exactly one business. Refuse to bind a profile that is
+    # already attached to another BU (prevents shared coordinates/reviews).
+    from app.services.ci_integrity import conflict_detail, find_gbp_conflict
+
+    other = await find_gbp_conflict(db, clean_place_id, exclude_bu_id=bu.id)
+    if other is not None:
+        raise HTTPException(status_code=409, detail=conflict_detail(other))
 
     # Update core business unit fields
     bu.google_business_place_id = clean_place_id
@@ -841,46 +867,6 @@ async def get_ci_run(
     }
 
 
-@router.post("/{bu_id}/ci/reanalyze")
-async def reanalyze_ci(
-    bu_id: str,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-) -> dict:
-    """Re-run analysis on the latest snapshot. **Zero Google calls.**
-
-    Use this when only the analysis/NLP pass should change (e.g. after an LLM
-    model update). It reuses the stored competitor set and never calls Places,
-    so it is safe while the Google quota is exhausted.
-    """
-    from app.services.ci_store import reanalyze_latest_run, run_to_payload
-
-    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
-    bu = result.scalar_one_or_none()
-    if not bu:
-        raise HTTPException(status_code=404, detail="Business Unit not found.")
-
-    run = await reanalyze_latest_run(db, bu)
-    if run is None:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error_code": CIErrorCode.ZERO_RESULTS.value,
-                "detail": "No succeeded CI run to re-analyze. Refresh from Google first.",
-            },
-        )
-
-    await db.commit()
-    params = run.params or {}
-    payload = run_to_payload(
-        run,
-        int(params.get("radius_m") or 10000),
-        int(params.get("top_n") or 5),
-    )
-    payload["status"] = "succeeded"
-    return payload
-
-
 @router.get("/{bu_id}/ci/readiness")
 async def ci_readiness(
     bu_id: str,
@@ -977,7 +963,7 @@ async def rescope_and_analyze_market(
 
     negative_reviews = ci_payload.get("negative_reviews_pool", []) or []
 
-    from app.services.openrouter_client import synthesize_ci_insights
+    from app.services.opencode_client import synthesize_ci_insights
 
     ci_payload = ci_payload if isinstance(ci_payload, dict) else {}
     ai_insights = await synthesize_ci_insights(

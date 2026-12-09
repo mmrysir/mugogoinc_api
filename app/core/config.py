@@ -57,10 +57,12 @@ class Settings(BaseSettings):
     google_places_api_key: str | None = None
     cpl_threshold_usd: float = 15.0
 
-    # ── OpenRouter LLM ───────────────────────────────────────────────────────
-    openrouter_api_key: str | None = None
-    openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    ai_model_slug: str = "google/gemini-2.5-flash"
+    # ── OpenCode LLM (single provider) ───────────────────────────────────────
+    # Base URL is environment-specific (Zen or Go) and must come from the
+    # environment; it is never hardcoded here.
+    opencode_api_key: str | None = None
+    opencode_base_url: str | None = None
+    ai_model_slug: str = "deepseek-v4.1-flash"
 
     # ── Google Search Console OAuth ──────────────────────────────────
     # Falls back to the shared Google Ads credentials if not separately specified.

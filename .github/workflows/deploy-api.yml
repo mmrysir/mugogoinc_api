@@ -27,12 +27,14 @@ jobs:
           GOOGLE_ADS_CONVERSION_ACTION_ID: ${{ secrets.GOOGLE_ADS_CONVERSION_ACTION_ID }}
           GOOGLE_CLOUD_API_KEY:          ${{ secrets.GOOGLE_CLOUD_API_KEY }}
           APP_BASE_URL:                  ${{ secrets.APP_BASE_URL }}
-          OPENROUTER_API_KEY:            ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY:              ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_BASE_URL:             ${{ secrets.OPENCODE_BASE_URL }}
+          AI_MODEL_SLUG:                 ${{ secrets.AI_MODEL_SLUG }}
         with:
           host:     ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key:      ${{ secrets.SSH_KEY }}
-          envs: GSC_CLIENT_ID,GSC_CLIENT_SECRET,GOOGLE_ADS_DEVELOPER_TOKEN,GOOGLE_ADS_CLIENT_ID,GOOGLE_ADS_CLIENT_SECRET,GOOGLE_ADS_REFRESH_TOKEN,GOOGLE_ADS_CUSTOMER_ID,GOOGLE_ADS_LOGIN_CUSTOMER_ID,GOOGLE_ADS_CONVERSION_ACTION_ID,GOOGLE_CLOUD_API_KEY,APP_BASE_URL,OPENROUTER_API_KEY
+          envs: GSC_CLIENT_ID,GSC_CLIENT_SECRET,GOOGLE_ADS_DEVELOPER_TOKEN,GOOGLE_ADS_CLIENT_ID,GOOGLE_ADS_CLIENT_SECRET,GOOGLE_ADS_REFRESH_TOKEN,GOOGLE_ADS_CUSTOMER_ID,GOOGLE_ADS_LOGIN_CUSTOMER_ID,GOOGLE_ADS_CONVERSION_ACTION_ID,GOOGLE_CLOUD_API_KEY,APP_BASE_URL,OPENCODE_API_KEY,OPENCODE_BASE_URL,AI_MODEL_SLUG
           script: |
             set -euo pipefail
 
@@ -76,12 +78,13 @@ jobs:
             _upsert_env "GOOGLE_ADS_CONVERSION_ACTION_ID" "$GOOGLE_ADS_CONVERSION_ACTION_ID"
             _upsert_env "GOOGLE_CLOUD_API_KEY"          "$GOOGLE_CLOUD_API_KEY"
             _upsert_env "APP_BASE_URL"                  "$APP_BASE_URL"
-            # Purge stale OpenRouter/AI entries, then write fresh
-            grep -vE '^(OPENROUTER_|AI_MODEL_SLUG)' .env > .env.tmp || true
+            # Single-provider policy: purge stale OpenRouter entries, then
+            # write the OpenCode settings from secrets (never hardcoded).
+            grep -vE '^OPENROUTER_' .env > .env.tmp || true
             mv .env.tmp .env
-            echo "OPENROUTER_API_KEY=${{ secrets.OPENROUTER_API_KEY }}" >> .env
-            echo "OPENROUTER_BASE_URL=https://openrouter.ai/api/v1" >> .env
-            echo "AI_MODEL_SLUG=google/gemini-2.5-flash" >> .env
+            _upsert_env "OPENCODE_API_KEY"  "$OPENCODE_API_KEY"
+            _upsert_env "OPENCODE_BASE_URL" "$OPENCODE_BASE_URL"
+            _upsert_env "AI_MODEL_SLUG"     "$AI_MODEL_SLUG"
             _upsert_env "CORS_ORIGINS"                  "https://engine.mugogoinc.com,https://mugogoinc.com,https://www.mugogoinc.com,http://localhost:3000,http://localhost:3002"
             _upsert_env "FRONTEND_URL"                 "https://engine.mugogoinc.com"
 
@@ -180,3 +183,12 @@ jobs:
             # prints secret values; failures must not break the deploy.
             echo "--> Checking Google OAuth credentials"
             PYTHONPATH=. python scripts/check_google_auth.py || true
+
+            # ── CI integrity + LLM configuration (read-only, non-fatal) ────
+            # Reports shared GBP identities / coordinate collisions and
+            # verifies OPENCODE_BASE_URL + AI_MODEL_SLUG via GET /models.
+            # No completion call is made, so an exhausted Go window is fine.
+            echo "--> [CI] Integrity report"
+            PYTHONPATH=. python scripts/ci_integrity_check.py || true
+            echo "--> [LLM] OpenCode key/model check"
+            PYTHONPATH=. python scripts/llm_smoke.py --models-only || true
