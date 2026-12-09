@@ -175,6 +175,17 @@ async def update_business_unit(
     for field, value in updates.items():
         setattr(bu, "extra_metadata" if field == "metadata" else field, value)
 
+    # Coordinates entered/confirmed in the UI are a trusted manual anchor.
+    if "latitude" in updates or "longitude" in updates:
+        meta = dict(bu.extra_metadata or {})
+        if bu.latitude is not None and bu.longitude is not None:
+            meta["coordinate_source"] = "manual"
+            meta["ci_geocode_pending"] = False
+        else:
+            meta.pop("coordinate_source", None)
+            meta["ci_geocode_pending"] = True
+        bu.extra_metadata = meta
+
     if gbp_changed:
         bu.google_business_rating = None
         bu.google_business_review_count = None
@@ -224,6 +235,17 @@ async def update_business_unit_profile(
 
     for field, value in updates.items():
         setattr(bu, "extra_metadata" if field == "metadata" else field, value)
+
+    # Coordinates entered/confirmed in the UI are a trusted manual anchor.
+    if "latitude" in updates or "longitude" in updates:
+        meta = dict(bu.extra_metadata or {})
+        if bu.latitude is not None and bu.longitude is not None:
+            meta["coordinate_source"] = "manual"
+            meta["ci_geocode_pending"] = False
+        else:
+            meta.pop("coordinate_source", None)
+            meta["ci_geocode_pending"] = True
+        bu.extra_metadata = meta
 
     if gbp_changed:
         bu.google_business_rating = None

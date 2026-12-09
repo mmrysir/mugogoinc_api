@@ -32,6 +32,7 @@ from sqlalchemy import select
 from app.core.database import AsyncSessionLocal
 from app.models.business_unit import BusinessUnit
 from app.models.ci import CICompetitor, CIRun
+from app.services.ci_coordinates import coordinates_trusted
 from app.services.ci_store import (
     build_run_params,
     extract_competitors,
@@ -76,12 +77,17 @@ async def main(apply: bool) -> None:
 
         migrated: list[tuple] = []
         skipped_no_coords: list[str] = []
+        skipped_untrusted: list[str] = []
         skipped_empty: list[str] = []
         skipped_duplicate: list[str] = []
 
         for bu in bus:
             if bu.latitude is None or bu.longitude is None:
                 skipped_no_coords.append(bu.name)
+                continue
+            if not coordinates_trusted(bu):
+                # City-derived / unknown anchors are not usable for CI.
+                skipped_untrusted.append(bu.name)
                 continue
 
             dfm = _as_dict(getattr(bu, "digital_footprint_metrics", None))
@@ -182,6 +188,12 @@ async def main(apply: bool) -> None:
     for name in skipped_no_coords:
         print(f"  - {name!r}")
     if not skipped_no_coords:
+        print("  (none)")
+
+    print(f"\nSkipped — untrusted (city/unknown) coordinates: {len(skipped_untrusted)}")
+    for name in skipped_untrusted:
+        print(f"  - {name!r}")
+    if not skipped_untrusted:
         print("  (none)")
 
     print(f"\nSkipped — empty legacy snapshot: {len(skipped_empty)}")

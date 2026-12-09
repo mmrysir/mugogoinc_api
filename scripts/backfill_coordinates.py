@@ -9,9 +9,14 @@ Sources, in order:
    ``google_business`` ``latitude``/``longitude``) — real Place Details data,
    not a city geocode.
 
-Coordinates are **never** derived from a city name. BUs that cannot be
-resolved are marked ``metadata.ci_geocode_pending = true`` so an explicit
-geocoding job can pick them up after the Google quota resets.
+Coordinates are **never** derived from a city name. Existing coordinates are
+classified and written to ``metadata.coordinate_source``:
+
+  * ``gbp`` / ``map_url`` / ``manual`` — trusted anchors
+  * ``city_geocode`` / ``unknown`` — provisional; CI stays blocked until a
+    human confirms them (or a trusted source is found)
+  * missing — marked ``metadata.ci_geocode_pending = true`` for an explicit
+    geocoding job after the Google quota resets
 
 Run on the server (or locally with a valid .env):
 
@@ -21,37 +26,27 @@ Run on the server (or locally with a valid .env):
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 from sqlalchemy import select
 
 from app.core.database import AsyncSessionLocal
 from app.models.business_unit import BusinessUnit
+from app.services.ci_coordinates import (
+    TRUSTED_SOURCES,
+    classify_coordinate_source,
+    stored_gbp_coords,
+)
 from app.services.places import extract_coords_from_map_url_or_redirect
 
 
-def _as_dict(value: Any) -> dict:
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except Exception:
-            return {}
-    return value if isinstance(value, dict) else {}
-
-
-def _coords_from_stored_gbp(bu: BusinessUnit) -> Optional[Tuple[float, float]]:
-    dfm = _as_dict(getattr(bu, "digital_footprint_metrics", None))
-    for key in ("gbp", "google_business"):
-        block = _as_dict(dfm.get(key))
-        lat, lng = block.get("latitude"), block.get("longitude")
-        if lat is not None and lng is not None:
-            try:
-                return float(lat), float(lng)
-            except (TypeError, ValueError):
-                continue
-    return None
+def _set_meta(bu: BusinessUnit, source: Optional[str], pending: bool) -> None:
+    meta = dict(bu.extra_metadata or {})
+    if source:
+        meta["coordinate_source"] = source
+    meta["ci_geocode_pending"] = pending
+    bu.extra_metadata = meta
 
 
 async def main(apply: bool) -> None:
@@ -59,12 +54,21 @@ async def main(apply: bool) -> None:
         result = await db.execute(select(BusinessUnit).order_by(BusinessUnit.name))
         bus = list(result.scalars().all())
 
-        rows: list[tuple] = []
+        trusted: list[tuple] = []
+        provisional: list[tuple] = []
+        missing: list[tuple] = []
+
         for bu in bus:
             if bu.latitude is not None and bu.longitude is not None:
-                rows.append((bu.name, bu.latitude, bu.longitude, "already_set"))
-                if apply and (bu.extra_metadata or {}).get("ci_geocode_pending"):
-                    bu.extra_metadata = {**(bu.extra_metadata or {}), "ci_geocode_pending": False}
+                source = classify_coordinate_source(bu)
+                if source in TRUSTED_SOURCES:
+                    trusted.append((bu.name, bu.latitude, bu.longitude, source))
+                    if apply:
+                        _set_meta(bu, source, pending=False)
+                else:
+                    provisional.append((bu.name, bu.latitude, bu.longitude, source))
+                    if apply:
+                        _set_meta(bu, source, pending=True)
                 continue
 
             coords = await extract_coords_from_map_url_or_redirect(
@@ -72,39 +76,43 @@ async def main(apply: bool) -> None:
             )
             source = "map_url"
             if not coords:
-                coords = _coords_from_stored_gbp(bu)
-                source = "stored_gbp"
+                coords = stored_gbp_coords(bu)
+                source = "gbp"
             if not coords:
-                rows.append((bu.name, None, None, "needs_manual"))
+                missing.append((bu.name, bu.google_business_map_url))
                 if apply:
-                    bu.extra_metadata = {**(bu.extra_metadata or {}), "ci_geocode_pending": True}
+                    _set_meta(bu, None, pending=True)
                 continue
 
             lat, lng = coords
-            rows.append((bu.name, lat, lng, source))
+            trusted.append((bu.name, lat, lng, source))
             if apply:
                 bu.latitude = lat
                 bu.longitude = lng
-                bu.extra_metadata = {**(bu.extra_metadata or {}), "ci_geocode_pending": False}
+                _set_meta(bu, source, pending=False)
 
         if apply:
             await db.commit()
 
-    resolved = [r for r in rows if r[3] in ("map_url", "stored_gbp", "already_set")]
-    manual = [r for r in rows if r[3] == "needs_manual"]
-
     print(f"\n== Backfill coordinates ({'APPLIED' if apply else 'DRY RUN'}) ==")
-    print(f"BUs scanned: {len(rows)}")
-    print(f"\nResolved from URL / cache, {len(resolved)}:")
-    for name, lat, lng, source in resolved:
+    print(f"BUs scanned: {len(bus)}")
+
+    print(f"\nTrusted anchors (URL / GBP / manual), {len(trusted)}:")
+    for name, lat, lng, source in trusted:
         print(f"  - {name!r}: {lat}, {lng}  (source={source})")
-    if not resolved:
+    if not trusted:
         print("  (none)")
 
-    print(f"\nNeed manual entry, {len(manual)}:")
-    for name, _lat, _lng, _source in manual:
-        print(f"  - {name!r}")
-    if not manual:
+    print(f"\nProvisional / unverified existing coords, {len(provisional)}:")
+    for name, lat, lng, source in provisional:
+        print(f"  - {name!r}: {lat}, {lng}  (source={source}) — needs manual confirmation")
+    if not provisional:
+        print("  (none)")
+
+    print(f"\nMissing — needs manual entry / geocode queue, {len(missing)}:")
+    for name, map_url in missing:
+        print(f"  - {name!r}: map_url={map_url!r}")
+    if not missing:
         print("  (none)")
 
 

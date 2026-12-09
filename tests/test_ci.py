@@ -18,6 +18,9 @@ def make_bu(**kwargs) -> SimpleNamespace:
         primary_type="spa",
         country_code="TZ",
         city="Zanzibar",
+        google_business_map_url=None,
+        digital_footprint_metrics={},
+        extra_metadata={"coordinate_source": "manual"},
     )
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)
@@ -54,6 +57,78 @@ def test_check_readiness_missing_city_is_warning():
     blockers, warnings = check_readiness(make_bu(city=None))
     assert "city" in warnings
     assert "city" not in blockers
+
+
+def test_check_readiness_blocks_city_geocode_coordinates():
+    bu = make_bu(
+        latitude=-6.1659,
+        longitude=39.2026,
+        extra_metadata={},
+        digital_footprint_metrics={},
+    )
+    blockers, warnings = check_readiness(bu)
+    assert "coordinates" in blockers
+    assert "coordinates_unverified" in warnings
+
+
+def test_check_readiness_trusts_stored_gbp_coordinates():
+    bu = make_bu(
+        latitude=-5.7280604,
+        longitude=39.3099939,
+        extra_metadata={},
+        digital_footprint_metrics={
+            "gbp": {"latitude": -5.7280604, "longitude": 39.3099939}
+        },
+    )
+    blockers, warnings = check_readiness(bu)
+    assert blockers == []
+    assert warnings == []
+
+
+# ── coordinate provenance ─────────────────────────────────────────────────────
+
+
+def test_classify_legacy_scope_coords_as_city_geocode():
+    from app.services.ci_coordinates import classify_coordinate_source
+
+    bu = make_bu(
+        latitude=-5.7228729,
+        longitude=39.3042925,
+        extra_metadata={},
+        digital_footprint_metrics={
+            "competitive_intelligence": {
+                "scope_config": {"center_coords": [-5.7228729, 39.3042925]}
+            }
+        },
+    )
+    assert classify_coordinate_source(bu) == "city_geocode"
+
+
+def test_classify_nairobi_center_as_city_geocode():
+    from app.services.ci_coordinates import classify_coordinate_source
+
+    bu = make_bu(
+        latitude=-1.2920659,
+        longitude=36.8219462,
+        extra_metadata={},
+        digital_footprint_metrics={},
+    )
+    assert classify_coordinate_source(bu) == "city_geocode"
+
+
+def test_classify_manual_source_is_trusted():
+    from app.services.ci_coordinates import classify_coordinate_source, coordinates_trusted
+
+    bu = make_bu(extra_metadata={"coordinate_source": "manual"})
+    assert classify_coordinate_source(bu) == "manual"
+    assert coordinates_trusted(bu) is True
+
+
+def test_classify_missing_coordinates():
+    from app.services.ci_coordinates import classify_coordinate_source
+
+    bu = make_bu(latitude=None, longitude=None, extra_metadata={})
+    assert classify_coordinate_source(bu) == "missing"
 
 
 # ── derive_country_code ───────────────────────────────────────────────────────

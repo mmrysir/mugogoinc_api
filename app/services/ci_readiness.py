@@ -94,8 +94,15 @@ def check_readiness(bu: Any) -> Tuple[List[str], List[str]]:
     blockers: List[str] = []
     warnings: List[str] = []
 
+    from app.services.ci_coordinates import coordinates_trusted
+
     if getattr(bu, "latitude", None) is None or getattr(bu, "longitude", None) is None:
         blockers.append("coordinates")
+    elif not coordinates_trusted(bu):
+        # Present but provisional (legacy city geocode / unknown). Never use a
+        # city-derived anchor for CI.
+        blockers.append("coordinates")
+        warnings.append("coordinates_unverified")
 
     primary_type = (
         getattr(bu, "primary_type", None)
