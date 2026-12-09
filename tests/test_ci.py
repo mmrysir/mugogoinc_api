@@ -885,3 +885,130 @@ async def test_backfill_ci_snapshots_is_idempotent_and_prunes_duplicates():
         runs = (await db.execute(select(CIRun))).scalars().all()
         assert [r.id for r in runs] == ["legacy-old"]
         assert runs[0].created_at.replace(tzinfo=timezone.utc) == original
+
+
+# ── Coordinate provenance: UI save must mark the anchor manual ────────────────
+
+
+async def _seed_bu_with_coords(org_id: str, bu_id: str) -> None:
+    """Seed a BU whose coords already equal the value the owner will re-save.
+
+    Mirrors beach holiday: coordinates present but ``coordinate_source`` is
+    ``unknown``, so readiness blocks CI until a manual save promotes it.
+    """
+    import app.models  # noqa: F401
+    from app.core.database import AsyncSessionLocal, Base, engine
+    from app.models.business_unit import BusinessUnit
+    from app.models.organization import Organization
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id=org_id, name="Coord Org"))
+        db.add(
+            BusinessUnit(
+                id=bu_id,
+                organization_id=org_id,
+                name="beach holiday",
+                owner_whatsapp_number="+255700000010",
+                owner_email="bh@example.com",
+                latitude=-5.8758493,
+                longitude=39.3478609,
+                primary_type="tour_operator",
+                country_code="TZ",
+                city="Zanzibar",
+                extra_metadata={"coordinate_source": "unknown", "ci_geocode_pending": True},
+            )
+        )
+        await db.commit()
+
+
+def _super_admin() -> "object":
+    from app.models.user import User, UserRole
+
+    return User(
+        id="admin-coord",
+        email="admin-coord@example.com",
+        name="Coord Admin",
+        hashed_password="x",
+        role=UserRole.SUPER_ADMIN,
+        is_approved=True,
+        is_frozen=False,
+    )
+
+
+async def _assert_manual(bu_id: str) -> None:
+    from app.core.database import AsyncSessionLocal
+    from app.models.business_unit import BusinessUnit
+    from app.services.ci_readiness import check_readiness
+
+    async with AsyncSessionLocal() as db:
+        bu = await db.get(BusinessUnit, bu_id)
+        meta = bu.extra_metadata or {}
+        assert bu.latitude == pytest.approx(-5.8758493)
+        assert bu.longitude == pytest.approx(39.3478609)
+        assert meta.get("coordinate_source") == "manual"
+        assert meta.get("ci_geocode_pending") is False
+        blockers, _warnings = check_readiness(bu)
+        assert "coordinates" not in blockers
+
+
+@pytest.mark.asyncio
+async def test_tenant_patch_persists_manual_coordinate_source():
+    """The Edit Profile modal calls PATCH /organizations/{org}/business-units/{id}."""
+    from app.core.database import AsyncSessionLocal
+    from app.routers.business_unit_audits import update_business_unit_full_profile
+    from app.schemas.business_unit import BusinessUnitUpdate
+
+    await _seed_bu_with_coords("org-coord-tenant", "bu-coord-tenant")
+
+    async with AsyncSessionLocal() as db:
+        await update_business_unit_full_profile(
+            "org-coord-tenant",
+            "bu-coord-tenant",
+            BusinessUnitUpdate(latitude=-5.8758493, longitude=39.3478609),
+            db,
+            _super_admin(),
+        )
+
+    await _assert_manual("bu-coord-tenant")
+
+
+@pytest.mark.asyncio
+async def test_patch_business_unit_persists_manual_coordinate_source():
+    from app.core.database import AsyncSessionLocal
+    from app.routers.business_units import update_business_unit
+    from app.schemas.business_unit import BusinessUnitUpdate
+
+    await _seed_bu_with_coords("org-coord-patch", "bu-coord-patch")
+
+    async with AsyncSessionLocal() as db:
+        await update_business_unit(
+            "bu-coord-patch",
+            BusinessUnitUpdate(latitude=-5.8758493, longitude=39.3478609),
+            db,
+            _super_admin(),
+        )
+
+    await _assert_manual("bu-coord-patch")
+
+
+@pytest.mark.asyncio
+async def test_put_profile_persists_manual_coordinate_source():
+    from app.core.database import AsyncSessionLocal
+    from app.routers.business_units import update_business_unit_profile
+    from app.schemas.business_unit import BusinessUnitUpdate
+
+    await _seed_bu_with_coords("org-coord-put", "bu-coord-put")
+
+    async with AsyncSessionLocal() as db:
+        await update_business_unit_profile(
+            "bu-coord-put",
+            BusinessUnitUpdate(latitude=-5.8758493, longitude=39.3478609),
+            db,
+            _super_admin(),
+        )
+
+    await _assert_manual("bu-coord-put")

@@ -181,6 +181,7 @@ async def update_business_unit_full_profile(
     updates = payload.model_dump(exclude_unset=True)
     updates.pop("google_business_rating", None)
     updates.pop("google_business_review_count", None)
+    metadata_update = updates.pop("metadata", None)
 
     # A GBP identifies exactly one business. Refuse to bind a profile that is
     # already attached to another BU (prevents shared coordinates/reviews).
@@ -202,6 +203,27 @@ async def update_business_unit_full_profile(
 
     for field, value in updates.items():
         setattr(bu, field, value)
+
+    # Merge any explicit metadata patch, then treat coordinates saved through
+    # the UI as a trusted manual anchor. This must happen even when the
+    # submitted values equal what is already stored: a manual save is an
+    # explicit confirmation of the anchor. Reassign the dict so the JSON
+    # column is marked dirty (in-place mutation would not persist).
+    meta = dict(bu.extra_metadata or {})
+    meta_changed = False
+    if isinstance(metadata_update, dict):
+        meta.update(metadata_update)
+        meta_changed = True
+    if "latitude" in updates or "longitude" in updates:
+        if bu.latitude is not None and bu.longitude is not None:
+            meta["coordinate_source"] = "manual"
+            meta["ci_geocode_pending"] = False
+        else:
+            meta.pop("coordinate_source", None)
+            meta["ci_geocode_pending"] = True
+        meta_changed = True
+    if meta_changed:
+        bu.extra_metadata = meta
 
     # Clear stale GBP metadata when identifiers change
     if gbp_changed:
