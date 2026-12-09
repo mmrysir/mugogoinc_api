@@ -660,19 +660,8 @@ async def _ci_core(
     payload["pain_points"] = pain_points
 
     snapshot = payload
-
-    # Persist to digital_footprint_metrics
-    existing = bu.digital_footprint_metrics
-    if isinstance(existing, str):
-        try:
-            existing = __import__("json").loads(existing)
-        except Exception:
-            existing = {}
-    if not isinstance(existing, dict):
-        existing = {}
-    existing["competitive_intelligence"] = snapshot
-    bu.digital_footprint_metrics = existing
-
+    # Persistence is handled by the caller (ci_store) so failed runs never
+    # overwrite the last good run and raw review text is stripped first.
     return snapshot
 
 async def run_competitive_semantic_module(
@@ -693,25 +682,63 @@ async def run_clean_ci_pipeline(
     force_refresh: bool = True,
     search_query: Optional[str] = None,
 ) -> dict:
-    """Full CI pipeline used by the refresh endpoint: runs core, commits, returns snapshot."""
-    # Apply scope settings to the BU
+    """Full CI pipeline used by the (deprecated) refresh endpoint.
+
+    Every call writes a new ``ci_runs`` row. On success the run is marked
+    ``succeeded`` and its competitors are persisted; on failure it is marked
+    ``failed`` and the last good run is served (``stale=True``) when one
+    exists. A failed run never overwrites the last good run.
+    """
+    from app.services.ci_store import (
+        build_run_params,
+        create_run,
+        find_cached_run,
+        finish_failure,
+        finish_success,
+        persist_compat_copy,
+    )
+
     bu.search_radius_meters = min(max(int(radius_meters), 1000), 50000)
     bu.competitor_limit = min(max(int(top_n), 1), 100)
 
-    snapshot = await _ci_core(bu, radius_meters=bu.search_radius_meters, limit=bu.competitor_limit, search_query=search_query)
+    radius = bu.search_radius_meters
+    limit = bu.competitor_limit
+    params = build_run_params(bu, radius, limit, source="google")
 
-    # Persist
-    existing = bu.digital_footprint_metrics
-    if isinstance(existing, str):
-        try:
-            existing = __import__("json").loads(existing)
-        except Exception:
-            existing = {}
-    if not isinstance(existing, dict):
-        existing = {}
-    existing["competitive_intelligence"] = snapshot
-    bu.digital_footprint_metrics = existing
+    # Non-forced refresh may reuse a wider, matching cached run (zero calls).
+    if not force_refresh:
+        cached = await find_cached_run(db, bu, params)
+        if cached is not None:
+            return cached.snapshot or {}
 
+    run = await create_run(db, bu, params)
+    try:
+        snapshot = await _ci_core(
+            bu, radius_meters=radius, limit=limit, search_query=search_query
+        )
+    except CIError as exc:
+        places_calls = 0 if exc.code == CIErrorCode.NOT_READY else 1
+        run.places_calls = places_calls
+        await finish_failure(db, run, exc.code.value)
+        await db.commit()
+
+        last_good = await find_cached_run(db, bu, params)
+        if last_good is not None:
+            payload = dict(last_good.snapshot or {})
+            payload["stale"] = True
+            payload["stale_reason"] = (
+                f"upstream {exc.code.value}; serving last good run from "
+                f"{last_good.created_at.isoformat() if last_good.created_at else 'unknown'}"
+            )
+            return payload
+        raise
+    except Exception:
+        await finish_failure(db, run, CIErrorCode.API_ERROR.value)
+        await db.commit()
+        raise
+
+    await finish_success(db, run, snapshot, places_calls=1)
+    persist_compat_copy(bu, snapshot)
     await db.commit()
     await db.refresh(bu)
     return snapshot

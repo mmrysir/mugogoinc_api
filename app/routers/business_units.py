@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -674,16 +674,23 @@ class CompetitorRefreshRequest(BaseModel):
 async def refresh_competitive_intelligence(
     bu_id: str,
     payload: CompetitorRefreshRequest,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """Re-scope and re-run competitive & semantic intelligence for a BU."""
+    """DEPRECATED — use ``POST /{bu_id}/ci/runs``.
+
+    Thin wrapper over the new pipeline, kept for existing callers only.
+    """
+    response.headers["Deprecation"] = "true"
+    response.headers["Link"] = f'</business-units/{bu_id}/ci/runs>; rel="successor-version"'
+
     result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
     bu = result.scalar_one_or_none()
     if not bu:
         raise HTTPException(status_code=404, detail="Business Unit not found.")
 
-    # Enforce readiness gate (coordinates, primary_type, country_code, city)
+    # Enforce readiness gate (coordinates + category)
     _require_ci_ready(bu)
 
     from app.services.competitors import run_clean_ci_pipeline
@@ -726,6 +733,100 @@ async def refresh_competitive_intelligence(
     }
 
 
+# ── Async CI runs ─────────────────────────────────────────────────────────────
+
+
+class CIRunRequest(BaseModel):
+    radius_m: int = Field(default=10000, ge=1000, le=50000)
+    top_n: int = Field(default=5)
+    search_query: Optional[str] = None
+
+
+@router.post("/{bu_id}/ci/runs", status_code=status.HTTP_202_ACCEPTED)
+async def create_ci_run(
+    bu_id: str,
+    payload: CIRunRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Queue a CI run. Returns 202 + run_id; poll ``GET /ci/runs/{run_id}``."""
+    if payload.top_n not in (3, 5, 10, 15, 20):
+        raise HTTPException(status_code=422, detail="top_n must be one of 3, 5, 10, 15, 20")
+
+    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
+    bu = result.scalar_one_or_none()
+    if not bu:
+        raise HTTPException(status_code=404, detail="Business Unit not found.")
+
+    _require_ci_ready(bu)
+
+    from app.services.ci_store import (
+        build_run_params,
+        create_run,
+        execute_ci_run_job,
+        reap_stuck_runs,
+    )
+
+    await reap_stuck_runs(db, bu.id)
+    params = build_run_params(bu, payload.radius_m, payload.top_n, source="google")
+    run = await create_run(db, bu, params)
+    await db.commit()
+
+    background_tasks.add_task(
+        execute_ci_run_job,
+        run.id,
+        bu.id,
+        payload.radius_m,
+        payload.top_n,
+        payload.search_query,
+    )
+    return {"run_id": run.id, "status": "running", "params": params}
+
+
+@router.get("/{bu_id}/ci/runs/{run_id}")
+async def get_ci_run(
+    bu_id: str,
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Poll a CI run. Succeeded runs return the full ``/ci/latest`` payload."""
+    from app.models.ci import CIRun
+    from app.services.ci_store import reap_stuck_runs, run_to_payload
+
+    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
+    bu = result.scalar_one_or_none()
+    if not bu:
+        raise HTTPException(status_code=404, detail="Business Unit not found.")
+
+    await reap_stuck_runs(db, bu.id)
+    run = await db.get(CIRun, run_id)
+    if not run or run.business_unit_id != bu.id:
+        raise HTTPException(status_code=404, detail="CI run not found.")
+
+    if run.status == "succeeded":
+        params = run.params or {}
+        payload = run_to_payload(
+            run,
+            int(params.get("radius_m") or 10000),
+            int(params.get("top_n") or 5),
+        )
+        payload["status"] = "succeeded"
+        return payload
+
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "stages": run.stages or {},
+        "error_code": run.error_code,
+        "places_calls": run.places_calls,
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "params": run.params or {},
+    }
+
+
 @router.get("/{bu_id}/ci/readiness")
 async def ci_readiness(
     bu_id: str,
@@ -759,45 +860,41 @@ async def ci_latest(
     if not bu:
         raise HTTPException(status_code=404, detail="Business Unit not found.")
 
-    # Enforce readiness gate
+    # Enforce readiness gate (coordinates + category)
     _require_ci_ready(bu)
 
-    existing = bu.digital_footprint_metrics
-    if isinstance(existing, str):
-        try:
-            existing = __import__("json").loads(existing)
-        except Exception:
-            existing = {}
-    if not isinstance(existing, dict):
-        existing = {}
-    ci = existing.get("competitive_intelligence") or {}
-    if not isinstance(ci, dict):
-        ci = {}
+    from app.services.ci_store import (
+        build_run_params,
+        find_cached_run,
+        reap_stuck_runs,
+        run_to_payload,
+    )
 
-    competitors = ci.get("competitors") or ci.get("competitor_matrix") or []
-    fetched_radius_m = int((ci.get("search_params") or {}).get("radius_km", 10) * 1000) if ci.get("search_params") else (getattr(bu, "search_radius_meters", 10000) or 10000)
+    await reap_stuck_runs(db, bu.id)
+    params = build_run_params(bu, radius_m, top_n, source="cached")
+    run = await find_cached_run(db, bu, params)
+    if run is None:
+        # No matching cached run. This is a typed, non-error state: the
+        # frontend shows "no data yet" and offers "Refresh from Google".
+        return {
+            "status": "no_data",
+            "error_code": CIErrorCode.ZERO_RESULTS.value,
+            "params": {"radius_m": radius_m, "top_n": top_n},
+            "fetched_radius_m": None,
+            "fetched_top_n": None,
+            "fetched_at": None,
+            "source": None,
+            "stale": False,
+            "stale_reason": None,
+            "needs_refresh": True,
+            "stages": {},
+            "analysis_source": None,
+            "data": [],
+            "full": {},
+            "message": "No cached CI run matches this scope. Refresh from Google to create one.",
+        }
 
-    # Filter by distance if available
-    filtered = []
-    for c in competitors:
-        dist = c.get("distance_m") or c.get("distance_meters")
-        if dist is None or int(dist) <= radius_m:
-            filtered.append(c)
-    filtered.sort(key=lambda x: (x.get("distance_m") or x.get("distance_meters") or 0))
-    sliced = filtered[:top_n]
-
-    needs_refresh = radius_m > fetched_radius_m
-
-    return {
-        "params": {"radius_m": radius_m, "top_n": top_n},
-        "fetched_radius_m": fetched_radius_m,
-        "fetched_at": ci.get("last_fetched_at") or ci.get("audited_at"),
-        "source": "cached",
-        "needs_refresh": needs_refresh,
-        "stale": False,
-        "data": sliced,
-        "full": ci,
-    }
+    return run_to_payload(run, radius_m, top_n)
 
 
 @router.post("/{bu_id}/competitors/rescope-market")
