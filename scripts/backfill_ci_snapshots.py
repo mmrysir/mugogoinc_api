@@ -27,7 +27,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.core.database import AsyncSessionLocal
 from app.models.business_unit import BusinessUnit
@@ -65,25 +65,48 @@ def _parse_dt(value: Any) -> Optional[datetime]:
     return dt
 
 
+def _sort_dt(value: Any) -> datetime:
+    parsed = _parse_dt(value)
+    return parsed or datetime.min.replace(tzinfo=timezone.utc)
+
+
 async def main(apply: bool) -> None:
     async with AsyncSessionLocal() as db:
         bus = list((await db.execute(select(BusinessUnit).order_by(BusinessUnit.name))).scalars().all())
 
-        # Include every status: a previously migrated run that later failed must
-        # still block a duplicate on re-run.
+        # A real CI run keeps rewriting ``competitive_intelligence.last_fetched_at``
+        # in the legacy snapshot, so the timestamp is NOT a stable identity. A
+        # legacy snapshot is one-per-BU: dedupe on ``business_unit_id``.
+        #
+        # Every status is included: a migrated run that later failed must still
+        # block a duplicate on re-run.
         existing = (await db.execute(select(CIRun))).scalars().all()
-        seen = {
-            (
-                r.business_unit_id,
-                (r.params or {}).get("legacy_key")
-                or (r.params or {}).get("legacy_fetched_at"),
-            )
-            for r in existing
-            # Include runs created by the first migration (which predates
-            # ``legacy_migrated``) as well as the new marker.
-            if (r.params or {}).get("legacy_migrated")
-            or (r.params or {}).get("legacy_fetched_at")
-        }
+        legacy_by_bu: dict[str, list[CIRun]] = {}
+        for r in existing:
+            params = r.params or {}
+            if params.get("legacy_migrated") or params.get("legacy_fetched_at"):
+                legacy_by_bu.setdefault(r.business_unit_id, []).append(r)
+
+        # Repeated runs of the old timestamp-keyed backfill created duplicate
+        # migration artifacts. Keep the earliest (the true original
+        # ``last_fetched_at``) and drop the later copies. These are migration
+        # artifacts only (source=cached), never real Google runs.
+        pruned = 0
+        for runs in legacy_by_bu.values():
+            if len(runs) <= 1:
+                continue
+            runs.sort(key=lambda r: _sort_dt(r.created_at))
+            for dup in runs[1:]:
+                pruned += 1
+                if not apply:
+                    continue
+                await db.execute(delete(CICompetitor).where(CICompetitor.run_id == dup.id))
+                await db.delete(dup)
+
+        if apply and pruned:
+            await db.commit()
+
+        seen_bus = set(legacy_by_bu.keys())
 
         migrated: list[tuple] = []
         skipped_no_coords: list[str] = []
@@ -107,14 +130,13 @@ async def main(apply: bool) -> None:
                 continue
 
             fetched_raw = ci.get("last_fetched_at") or ci.get("audited_at")
-            # Stable key even when the legacy snapshot has no timestamp, so a
-            # second --apply can never create a duplicate run.
-            legacy_key = str(fetched_raw) if fetched_raw else "legacy:no-timestamp"
-            key = (bu.id, legacy_key)
-            if key in seen:
+            # ``fetched_raw`` is refreshed by real CI runs, so it is not an
+            # identity; dedupe per BU instead.
+            if bu.id in seen_bus:
                 skipped_duplicate.append(bu.name)
                 continue
-            seen.add(key)
+            seen_bus.add(bu.id)
+            legacy_key = str(fetched_raw) if fetched_raw else "legacy:no-timestamp"
 
             fetched_at = _parse_dt(fetched_raw) or datetime.now(timezone.utc)
             scope = _as_dict(ci.get("scope_config"))
@@ -198,6 +220,10 @@ async def main(apply: bool) -> None:
     for name, fetched, radius, top_n, comps in migrated:
         print(f"  - {name!r}: fetched_at={fetched}, radius_m={radius}, top_n={top_n}, competitors={comps}")
     if not migrated:
+        print("  (none)")
+
+    print(f"\nPruned duplicate migration artifacts: {pruned}")
+    if not pruned:
         print("  (none)")
 
     print(f"\nSkipped — no coordinates: {len(skipped_no_coords)}")

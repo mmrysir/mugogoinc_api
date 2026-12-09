@@ -60,6 +60,11 @@ async def run_comprehensive_agency_audit(bu: Any, db: AsyncSession) -> dict:
 
     # 4. Run Competitive & Semantic Module (final pillar — includes competitor fetch + NLP)
     competitive_snapshot = await run_competitive_semantic_module(bu)
+    # Raw review text is not persisted anywhere until Google caching terms are
+    # confirmed. The legacy audit path used to bypass this; sanitize here too.
+    from app.services.ci_store import sanitize_snapshot
+
+    competitive_snapshot = sanitize_snapshot(competitive_snapshot)
     competitors_data = competitive_snapshot.get("competitor_matrix", [])
 
     # 5. Compute Pillar Scores

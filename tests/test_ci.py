@@ -775,3 +775,113 @@ async def test_gbp_place_id_conflict_is_detected():
         assert other is not None and other.id == "bu-a"
         # Clearing / unset ids are never conflicts.
         assert await find_gbp_conflict(db, None, exclude_bu_id="bu-b") is None
+
+
+def test_sanitize_snapshot_strips_matrix_review_text():
+    """The legacy audit_runner path must not persist review excerpts either."""
+    from app.services.ci_store import sanitize_snapshot
+
+    snapshot = {
+        "negative_reviews_pool": [{"text": "raw review"}],
+        "competitor_matrix": [
+            {"name": "Rival", "low_rated_reviews": [{"text": "raw review"}]}
+        ],
+    }
+    clean = sanitize_snapshot(snapshot)
+    assert "negative_reviews_pool" not in clean
+    assert "low_rated_reviews" not in clean["competitor_matrix"][0]
+
+
+@pytest.mark.asyncio
+async def test_backfill_ci_snapshots_is_idempotent_and_prunes_duplicates():
+    """Re-running the migration must not create rows; duplicate artifacts are pruned.
+
+    Real CI runs keep rewriting the legacy snapshot's ``last_fetched_at``, so
+    the migration dedupes per Business Unit and keeps the earliest run (the
+    true original timestamp).
+    """
+    import importlib.util
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from sqlalchemy import select
+
+    import app.models  # noqa: F401
+    from app.core.database import AsyncSessionLocal, Base, engine
+    from app.models.business_unit import BusinessUnit
+    from app.models.ci import CIRun
+    from app.models.organization import Organization
+
+    spec = importlib.util.spec_from_file_location(
+        "backfill_ci_snapshots",
+        Path(__file__).resolve().parents[1] / "scripts" / "backfill_ci_snapshots.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+
+    original = datetime(2026, 11, 26, 19, 5, 54, tzinfo=timezone.utc)
+    duplicate = datetime(2026, 12, 9, 0, 33, 19, tzinfo=timezone.utc)
+    legacy_snapshot = {
+        "competitive_intelligence": {
+            "last_fetched_at": duplicate.isoformat(),
+            "audited_at": duplicate.isoformat(),
+            "competitors": [{"name": "Rival", "distance_m": 1000}],
+        }
+    }
+
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id="org-bf", name="Backfill Org"))
+        db.add(
+            BusinessUnit(
+                id="bu-bf",
+                organization_id="org-bf",
+                name="Waridi",
+                owner_whatsapp_number="+255700000009",
+                owner_email="bf@example.com",
+                latitude=-5.728,
+                longitude=39.31,
+                primary_type="spa",
+                country_code="TZ",
+                city="Nungwi",
+                extra_metadata={"coordinate_source": "gbp"},
+                digital_footprint_metrics=legacy_snapshot,
+            )
+        )
+        db.add_all(
+            [
+                CIRun(
+                    id="legacy-old",
+                    business_unit_id="bu-bf",
+                    params={"legacy_fetched_at": original.isoformat(), "source": "cached"},
+                    status="succeeded",
+                    stages={},
+                    places_calls=0,
+                    snapshot=legacy_snapshot,
+                    created_at=original,
+                    finished_at=original,
+                ),
+                CIRun(
+                    id="legacy-dup",
+                    business_unit_id="bu-bf",
+                    params={"legacy_migrated": True, "source": "cached"},
+                    status="succeeded",
+                    stages={},
+                    places_calls=0,
+                    snapshot=legacy_snapshot,
+                    created_at=duplicate,
+                    finished_at=duplicate,
+                ),
+            ]
+        )
+        await db.commit()
+
+    await module.main(True)
+
+    async with AsyncSessionLocal() as db:
+        runs = (await db.execute(select(CIRun))).scalars().all()
+        assert [r.id for r in runs] == ["legacy-old"]
+        assert runs[0].created_at.replace(tzinfo=timezone.utc) == original
