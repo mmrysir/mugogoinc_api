@@ -118,15 +118,10 @@ jobs:
             echo "--> Verifying database schema"
             PYTHONPATH=. python scripts/verify_schema.py
 
-            # ── 3b. CI backfills (idempotent, zero Google calls) ─────────
-            echo "--> [CI] Backfilling country_code (city -> phone)"
-            PYTHONPATH=. python scripts/backfill_country_code.py --apply || true
-            echo "--> [CI] Backfilling coordinates (URL / GBP cache only)"
-            PYTHONPATH=. python scripts/backfill_coordinates.py --apply || true
-            echo "--> [CI] Dry run (query/anchor/category)"
-            PYTHONPATH=. python scripts/ci_dry_run.py || true
-            echo "--> [CI] Migrating legacy snapshots -> ci_runs / ci_competitors"
-            PYTHONPATH=. python scripts/backfill_ci_snapshots.py --apply || true
+            # CI backfills (country, coordinates, legacy snapshot migration)
+            # were one-off steps and have been applied. They were idempotent,
+            # but re-running them on every deploy is unnecessary; the scripts
+            # remain available for manual use.
 
             # ── Start or restart under PM2 ────────────────────────────────
             # Pin the worker count to 2. ecosystem.config.js is the source of
