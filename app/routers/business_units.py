@@ -682,50 +682,64 @@ async def refresh_competitive_intelligence(
 
     Thin wrapper over the new pipeline, kept for existing callers only.
     """
-    response.headers["Deprecation"] = "true"
-    response.headers["Link"] = f'</business-units/{bu_id}/ci/runs>; rel="successor-version"'
+    deprecation_headers = {
+        "Deprecation": "true",
+        "Link": f'</business-units/{bu_id}/ci/runs>; rel="successor-version"',
+    }
+    response.headers.update(deprecation_headers)
 
-    result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
-    bu = result.scalar_one_or_none()
-    if not bu:
-        raise HTTPException(status_code=404, detail="Business Unit not found.")
-
-    # Enforce readiness gate (coordinates + category)
-    _require_ci_ready(bu)
-
-    from app.services.competitors import run_clean_ci_pipeline
-
-    # Effective scope — Google Places (New) hard-caps radius at 50km
-    if payload.radius is not None:
-        effective_radius_meters = min(int(payload.radius), 50000)
-    elif payload.radius_km is not None:
-        effective_radius_meters = int(round(min(float(payload.radius_km), 50.0) * 1000.0))
-    else:
-        effective_radius_meters = 10000
-
-    if payload.top_n is not None:
-        effective_rivals = min(max(int(payload.top_n), 1), 20)
-    elif payload.rivals_count is not None:
-        effective_rivals = min(max(int(payload.rivals_count), 1), 20)
-    else:
-        effective_rivals = 5
-
-    logger = __import__("logging").getLogger("mugogo.competitors")
-    logger.info("[CI Refresh] Unit: %s | Radius: %sm | Top N: %s", bu_id, effective_radius_meters, effective_rivals)
+    def _raise(exc: HTTPException) -> None:
+        # FastAPI rebuilds the response for HTTPException, so headers set on
+        # ``response`` are lost on the error path. Re-attach them.
+        exc.headers = {**(exc.headers or {}), **deprecation_headers}
+        raise exc
 
     try:
-        snapshot = await run_clean_ci_pipeline(
-            db=db,
-            bu=bu,
-            radius_meters=effective_radius_meters,
-            top_n=effective_rivals,
-            force_refresh=payload.force_refresh,
-            search_query=payload.search_query,
-        )
-    except CIError as e:
-        raise _ci_error_to_http(e)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"CI pipeline failed: {type(e).__name__}: {str(e)[:500]}")
+        result = await db.execute(select(BusinessUnit).where(BusinessUnit.id == bu_id))
+        bu = result.scalar_one_or_none()
+        if not bu:
+            raise HTTPException(status_code=404, detail="Business Unit not found.")
+
+        # Enforce readiness gate (coordinates + category)
+        _require_ci_ready(bu)
+
+        from app.services.competitors import run_clean_ci_pipeline
+
+        # Effective scope — Google Places (New) hard-caps radius at 50km
+        if payload.radius is not None:
+            effective_radius_meters = min(int(payload.radius), 50000)
+        elif payload.radius_km is not None:
+            effective_radius_meters = int(round(min(float(payload.radius_km), 50.0) * 1000.0))
+        else:
+            effective_radius_meters = 10000
+
+        if payload.top_n is not None:
+            effective_rivals = min(max(int(payload.top_n), 1), 20)
+        elif payload.rivals_count is not None:
+            effective_rivals = min(max(int(payload.rivals_count), 1), 20)
+        else:
+            effective_rivals = 5
+
+        logger = __import__("logging").getLogger("mugogo.competitors")
+        logger.info("[CI Refresh] Unit: %s | Radius: %sm | Top N: %s", bu_id, effective_radius_meters, effective_rivals)
+
+        try:
+            snapshot = await run_clean_ci_pipeline(
+                db=db,
+                bu=bu,
+                radius_meters=effective_radius_meters,
+                top_n=effective_rivals,
+                force_refresh=payload.force_refresh,
+                search_query=payload.search_query,
+            )
+        except CIError as e:
+            raise _ci_error_to_http(e)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"CI pipeline failed: {type(e).__name__}: {str(e)[:500]}")
+    except HTTPException as exc:
+        _raise(exc)
 
     return {
         "status": "success",
