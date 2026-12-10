@@ -1,0 +1,42 @@
+name: CI Rating Audit
+
+# On-demand, read-only by default. Runs the rating/Place-ID audit against the
+# production checkout. `autobind=true` runs the conservative (<=150 m + close
+# name) Place ID binder for trusted anchors that have no Place ID.
+on:
+  workflow_dispatch:
+    inputs:
+      autobind:
+        description: "Run the conservative Place ID auto-bind"
+        required: false
+        default: false
+        type: boolean
+      live:
+        description: "Resolve live Google Place Details"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ci-rating-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Audit CI ratings on the production server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          script: |
+            set -euo pipefail
+            cd /var/www/mugogoinc/mugogoinc_api
+            source venv/bin/activate
+            ARGS=""
+            if [ "${{ inputs.autobind }}" = "true" ]; then ARGS="$ARGS --autobind"; fi
+            if [ "${{ inputs.live }}" = "true" ]; then ARGS="$ARGS --live"; fi
+            echo "--> Running scripts/audit_ci_ratings.py $ARGS"
+            PYTHONPATH=. python scripts/audit_ci_ratings.py $ARGS
