@@ -2,8 +2,8 @@
 
 Prints, for each BU: Place ID, stored rating/review count, coordinate source,
 CI readiness and the resolved ``client_rating`` / ``client_rating_source``.
-Also shows the latest succeeded CI snapshot's rating source so before/after can
-be compared.
+Also shows the latest succeeded CI run's read-time stats (the same payload the
+UI receives), so before/after can be compared.
 
 Dry run by default. ``--autobind`` runs the conservative Place ID binder for
 trusted anchors that have no Place ID; ``--live`` additionally resolves live
@@ -28,6 +28,7 @@ from app.services.ci_autobind import autobind_place_id
 from app.services.ci_coordinates import classify_coordinate_source, coordinates_trusted
 from app.services.ci_readiness import check_readiness
 from app.services.ci_stats import resolve_client_rating
+from app.services.ci_store import run_to_payload
 
 
 async def _latest_snapshot(db, bu_id: str):
@@ -83,12 +84,19 @@ async def main(autobind: bool, live: bool) -> int:
 
             latest = await _latest_snapshot(db, bu.id)
             if latest is not None:
-                snap = latest.snapshot or {}
+                # Show the authoritative read-time payload (the same one the UI
+                # sees), not the raw legacy snapshot which may hold 0.0.
+                payload = run_to_payload(latest, 10000, 5, bu=bu)
+                full = payload.get("full") or {}
+                pillar = full.get("pillar_summary") or {}
                 print(
                     f"    latest_run={latest.id[:8]} "
-                    f"snapshot_client_rating={snap.get('client_rating')} "
-                    f"snapshot_source={snap.get('client_rating_source')} "
-                    f"snapshot_market_avg={snap.get('market_avg_rating')}"
+                    f"read_time_client_rating={payload.get('client_rating')} "
+                    f"read_time_source={payload.get('client_rating_source')} "
+                    f"market_avg={payload.get('market_avg_rating')} "
+                    f"rated={payload.get('market_rated_count')} "
+                    f"rank={pillar.get('market_rank')}/{pillar.get('total_evaluated')} "
+                    f"visible_rows={len(payload.get('data') or [])}"
                 )
 
         if autobind:
