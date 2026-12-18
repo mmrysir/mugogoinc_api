@@ -1,0 +1,27 @@
+name: SEO Console Audit
+
+# On-demand, read-only verification of the SEO Console tables and the
+# idempotent Content Pruning seed against the production database.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: seo-console-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Audit SEO Console seed on the production server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          script: |
+            set -euo pipefail
+            cd /var/www/mugogoinc/mugogoinc_api
+            source venv/bin/activate
+            echo "--> Running scripts/audit_seo_console.py"
+            PYTHONPATH=. python scripts/audit_seo_console.py

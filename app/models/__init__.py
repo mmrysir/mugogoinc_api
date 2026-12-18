@@ -7,10 +7,18 @@ from app.models.tenant_channels import AgentOrgAssignment, ClientMarketingChanne
 from app.models.invitation import Invitation, InvitationStatus, InvitationRole
 from app.models.audit import AuditLead
 from app.models.ci import CIRun, CICompetitor
+from app.models.seo_console import (
+    BuSeoChecklistRun,
+    SeoPlaybookItem,
+    SeoPlaybookPillar,
+)
 
 __all__ = [
     "CIRun",
     "CICompetitor",
+    "BuSeoChecklistRun",
+    "SeoPlaybookItem",
+    "SeoPlaybookPillar",
     "Organization",
     "OrgStatus",
     "BusinessUnit",

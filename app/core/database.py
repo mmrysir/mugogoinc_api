@@ -95,3 +95,9 @@ async def create_all_tables() -> None:
             )
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(repair_schema_drift, Base.metadata)
+        # Idempotent SEO playbook seed (keyed by slug; never overwrites edits).
+        from app.services.seo_seed import seed_seo_playbook_sync
+
+        seeded = await conn.run_sync(seed_seo_playbook_sync)
+        if seeded:
+            logger.info("Seeded SEO Console playbook pillar 'content-pruning'")
