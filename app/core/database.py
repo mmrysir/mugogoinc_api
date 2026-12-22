@@ -100,4 +100,4 @@ async def create_all_tables() -> None:
 
         seeded = await conn.run_sync(seed_seo_playbook_sync)
         if seeded:
-            logger.info("Seeded SEO Console playbook pillar 'content-pruning'")
+            logger.info("Seeded/upgraded SEO & AEO Console P0-P3 playbook pillars")

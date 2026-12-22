@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+PriorityTier = Literal["P0", "P1", "P2", "P3"]
+TrackTag = Literal["SEO", "AEO", "BOTH"]
 
 
 # ── Playbook schemas ──────────────────────────────────────────────────────────
@@ -14,8 +18,10 @@ class SeoPlaybookItemIn(BaseModel):
     label: str = Field(..., min_length=1, max_length=160)
     agent_instruction: str = Field(..., min_length=1)
     client_recommendation_template: str = Field(..., min_length=1)
-    weight: int = Field(..., gt=0, strict=True)
+    weight: int = Field(..., ge=0, strict=True)
     sort_order: int = 0
+    avoid_rules: List[str] = Field(default_factory=list)
+    is_scored: bool = True
 
 
 class SeoPlaybookPillarIn(BaseModel):
@@ -25,16 +31,25 @@ class SeoPlaybookPillarIn(BaseModel):
     summary: str = Field(..., min_length=1)
     why_it_matters: str = Field(..., min_length=1)
     sop_markdown: str = Field(..., min_length=1)
+    priority_tier: PriorityTier = "P1"
+    track: TrackTag = "BOTH"
     is_active: bool = True
     items: List[SeoPlaybookItemIn] = Field(..., min_length=1)
 
     @model_validator(mode="after")
-    def _weights_sum_to_100(self) -> "SeoPlaybookPillarIn":
-        total = sum(item.weight for item in self.items)
-        if total != 100:
-            raise ValueError(
-                f"Pillar item weights must sum to 100 (got {total})"
-            )
+    def _validate_weights(self) -> "SeoPlaybookPillarIn":
+        scored_items = [item for item in self.items if item.is_scored]
+        for item in scored_items:
+            if item.weight <= 0:
+                raise ValueError(
+                    f"Scored item '{item.label}' must have a positive integer weight"
+                )
+        if scored_items:
+            total = sum(item.weight for item in scored_items)
+            if total != 100:
+                raise ValueError(
+                    f"Scored pillar item weights must sum to 100 (got {total})"
+                )
         return self
 
 
@@ -44,7 +59,23 @@ class SeoPlaybookPillarPatchIn(BaseModel):
     summary: Optional[str] = Field(None, min_length=1)
     why_it_matters: Optional[str] = Field(None, min_length=1)
     sop_markdown: Optional[str] = Field(None, min_length=1)
+    priority_tier: Optional[PriorityTier] = None
+    track: Optional[TrackTag] = None
     is_active: Optional[bool] = None
+
+
+def _coerce_string_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except Exception:
+            return []
+        value = parsed
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value]
 
 
 class SeoPlaybookItemOut(BaseModel):
@@ -57,6 +88,18 @@ class SeoPlaybookItemOut(BaseModel):
     client_recommendation_template: str
     weight: int
     sort_order: int
+    avoid_rules: List[str] = Field(default_factory=list)
+    is_scored: bool = True
+
+    @field_validator("avoid_rules", mode="before")
+    @classmethod
+    def _parse_avoid_rules(cls, value: Any) -> list[str]:
+        return _coerce_string_list(value)
+
+    @field_validator("is_scored", mode="before")
+    @classmethod
+    def _default_is_scored(cls, value: Any) -> bool:
+        return True if value is None else value
 
 
 class SeoPlaybookPillarOut(BaseModel):
@@ -68,10 +111,22 @@ class SeoPlaybookPillarOut(BaseModel):
     summary: str
     why_it_matters: str
     sop_markdown: str
+    priority_tier: PriorityTier = "P1"
+    track: TrackTag = "BOTH"
     is_active: bool
     created_at: datetime
     updated_at: datetime
     items: List[SeoPlaybookItemOut] = Field(default_factory=list)
+
+    @field_validator("priority_tier", mode="before")
+    @classmethod
+    def _default_priority_tier(cls, value: Any) -> str:
+        return value or "P1"
+
+    @field_validator("track", mode="before")
+    @classmethod
+    def _default_track(cls, value: Any) -> str:
+        return value or "BOTH"
 
 
 # ── Checklist run schemas ─────────────────────────────────────────────────────
@@ -80,6 +135,13 @@ class SeoPlaybookPillarOut(BaseModel):
 class SeoRunUpdateIn(BaseModel):
     checked_item_ids: List[str] = Field(default_factory=list)
     notes: Dict[str, str] = Field(default_factory=dict)
+
+
+class SeoRunWarning(BaseModel):
+    code: str
+    item_id: Optional[str] = None
+    item_label: Optional[str] = None
+    message: str
 
 
 class SeoRunOut(BaseModel):
@@ -91,6 +153,7 @@ class SeoRunOut(BaseModel):
     status: str
     checked_item_ids: List[str] = Field(default_factory=list)
     notes: Dict[str, str] = Field(default_factory=dict)
+    warnings: List[SeoRunWarning] = Field(default_factory=list)
     completed_by: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None

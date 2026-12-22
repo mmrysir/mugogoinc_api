@@ -47,6 +47,7 @@ from app.schemas.seo_console import (
 )
 from app.services.seo_console import (
     build_recommendation,
+    build_run_warnings,
     current_cycle_label,
     filter_checked_ids,
     filter_notes,
@@ -55,6 +56,8 @@ from app.services.seo_console import (
 )
 
 router = APIRouter(tags=["SEO Console"])
+
+_TIER_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -120,9 +123,14 @@ async def _load_active_pillars(db: AsyncSession) -> List[SeoPlaybookPillar]:
         select(SeoPlaybookPillar)
         .options(selectinload(SeoPlaybookPillar.items))
         .where(SeoPlaybookPillar.is_active.is_(True))
-        .order_by(SeoPlaybookPillar.created_at.asc(), SeoPlaybookPillar.slug.asc())
     )
     pillars = list(result.scalars().all())
+    pillars.sort(
+        key=lambda pillar: (
+            _TIER_ORDER.get(pillar.priority_tier or "P1", 9),
+            pillar.title,
+        )
+    )
     for pillar in pillars:
         pillar.items.sort(key=lambda item: (item.sort_order, item.label))
     return pillars
@@ -158,6 +166,7 @@ def _build_run_out(
             status=status_for_score(0),
             checked_item_ids=[],
             notes={},
+            warnings=build_run_warnings(pillar, items, []),
             completed_by=None,
             created_at=None,
             updated_at=None,
@@ -175,6 +184,7 @@ def _build_run_out(
         status=status_for_score(score),
         checked_item_ids=checked,
         notes=notes,
+        warnings=build_run_warnings(pillar, items, checked),
         completed_by=run.completed_by,
         created_at=run.created_at,
         updated_at=run.updated_at,
@@ -238,6 +248,8 @@ async def upsert_pillar(
             summary=body.summary,
             why_it_matters=body.why_it_matters,
             sop_markdown=body.sop_markdown,
+            priority_tier=body.priority_tier,
+            track=body.track,
             is_active=body.is_active,
             created_at=now,
             updated_at=now,
@@ -250,6 +262,8 @@ async def upsert_pillar(
         pillar.summary = body.summary
         pillar.why_it_matters = body.why_it_matters
         pillar.sop_markdown = body.sop_markdown
+        pillar.priority_tier = body.priority_tier
+        pillar.track = body.track
         pillar.is_active = body.is_active
         pillar.updated_at = now
 
@@ -284,6 +298,8 @@ async def upsert_pillar(
                     client_recommendation_template=item_in.client_recommendation_template,
                     weight=item_in.weight,
                     sort_order=item_in.sort_order,
+                    avoid_rules=list(item_in.avoid_rules),
+                    is_scored=item_in.is_scored,
                 )
                 db.add(item)
             else:
@@ -292,6 +308,8 @@ async def upsert_pillar(
                 item.client_recommendation_template = item_in.client_recommendation_template
                 item.weight = item_in.weight
                 item.sort_order = item_in.sort_order
+                item.avoid_rules = list(item_in.avoid_rules)
+                item.is_scored = item_in.is_scored
             kept_ids.add(item.id)
         else:
             item = SeoPlaybookItem(
@@ -302,6 +320,8 @@ async def upsert_pillar(
                 client_recommendation_template=item_in.client_recommendation_template,
                 weight=item_in.weight,
                 sort_order=item_in.sort_order,
+                avoid_rules=list(item_in.avoid_rules),
+                is_scored=item_in.is_scored,
             )
             db.add(item)
             kept_ids.add(item.id)

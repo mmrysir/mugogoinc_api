@@ -1,7 +1,7 @@
 name: SEO Console Audit
 
-# On-demand, read-only verification of the SEO Console tables and the
-# idempotent Content Pruning seed against the production database.
+# On-demand, read-only verification of the SEO & AEO Console tables and the
+# idempotent P0-P3 playbook seed against the production database.
 on:
   workflow_dispatch:
 

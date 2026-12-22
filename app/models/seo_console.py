@@ -38,6 +38,18 @@ class SeoPlaybookPillar(Base):
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     why_it_matters: Mapped[str] = mapped_column(Text, nullable=False)
     sop_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    priority_tier: Mapped[str] = mapped_column(
+        String(8),
+        nullable=False,
+        default="P1",
+        server_default=text("'P1'"),
+    )
+    track: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="BOTH",
+        server_default=text("'BOTH'"),
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -92,6 +104,18 @@ class SeoPlaybookItem(Base):
         nullable=False,
         default=0,
         server_default=text("0"),
+    )
+    avoid_rules: Mapped[list] = mapped_column(
+        JSON,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    is_scored: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
     )
 
     pillar: Mapped["SeoPlaybookPillar"] = relationship(
