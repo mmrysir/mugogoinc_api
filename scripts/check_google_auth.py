@@ -19,11 +19,13 @@ import asyncio
 import sys
 
 import httpx
+from google.ads.googleads.errors import GoogleAdsException
 from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.business_unit import BusinessUnit
+from app.services.google_ads import get_google_ads_client
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 
@@ -68,8 +70,6 @@ async def _check_refresh(
 
 
 def _list_accessible_customers() -> list[str]:
-    from app.services.google_ads import get_google_ads_client
-
     client = get_google_ads_client()
     service = client.get_service("CustomerService")
     response = service.list_accessible_customers()
@@ -80,12 +80,72 @@ async def _check_google_ads_api() -> bool:
     if not settings.google_ads_developer_token:
         print("[GOOGLE_ADS_API] MISSING developer token")
         return False
+    if not settings.google_ads_customer_id:
+        print("[GOOGLE_ADS_API] MISSING configured customer id")
+        return False
+    configured_customer_id = settings.google_ads_customer_id.replace("-", "")
     try:
         customers = await asyncio.to_thread(_list_accessible_customers)
     except Exception as exc:  # noqa: BLE001 - diagnostic output only
         print(f"[GOOGLE_ADS_API] FAILED: {exc}")
         return False
+
     print(f"[GOOGLE_ADS_API] OK — {len(customers)} accessible customer(s)")
+
+    # Verify the configured customer is actually usable for API calls (e.g.
+    # Keyword Planner). A CANCELED/SUSPENDED account can still appear in the
+    # accessible list, but calls fail with CUSTOMER_NOT_ENABLED.
+    try:
+        client = get_google_ads_client()
+        service = client.get_service("GoogleAdsService")
+        rows = list(
+            service.search(
+                customer_id=configured_customer_id,
+                query=(
+                    "SELECT customer.id, customer.descriptive_name, "
+                    "customer.status, customer.manager FROM customer LIMIT 1"
+                ),
+            )
+        )
+        if not rows:
+            print(
+                f"[GOOGLE_ADS_API] FAILED: configured customer "
+                f"{configured_customer_id} returned no customer record"
+            )
+            return False
+        customer = rows[0].customer
+        status_name = customer.status.name
+        if status_name != "ENABLED":
+            print(
+                f"[GOOGLE_ADS_API] FAILED: configured customer "
+                f"{configured_customer_id} is {status_name}; Keyword Planner "
+                "requires an ENABLED customer (not a canceled child account)"
+            )
+            return False
+        print(
+            f"[GOOGLE_ADS_API] OK — configured customer {configured_customer_id} "
+            f"({customer.descriptive_name or 'unnamed'}) is ENABLED"
+            + (" (manager)" if customer.manager else "")
+        )
+    except GoogleAdsException as exc:
+        details = []
+        try:
+            for error in exc.failure.errors:
+                details.append(error.message or error.error_code.name)
+        except Exception:  # noqa: BLE001
+            pass
+        reason = "; ".join(details) if details else str(exc)
+        print(
+            f"[GOOGLE_ADS_API] FAILED: configured customer "
+            f"{configured_customer_id} is not usable: {reason[:300]}"
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 - diagnostic output only
+        print(
+            f"[GOOGLE_ADS_API] FAILED: configured customer "
+            f"{configured_customer_id} check error: {exc}"
+        )
+        return False
     return True
 
 
